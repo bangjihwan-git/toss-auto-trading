@@ -4,8 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+from .accounts import Accounts
 from .auth import Auth, set_password
-from .challenge import Challenge
 from .dart import Dart
 from .engine import Engine
 from .openrouter import OpenRouter
@@ -69,7 +69,7 @@ def main():
     except (ValueError, OSError) as x:
         a.error(f".env 설정을 확인하세요: {x}")
     engine = Engine(store, VirtualSource(store), ai, dart)
-    Challenge(engine, str(Path(o.db).with_name(Path(o.db).stem + "-challenge.db")))
+    Accounts(engine, o.db)
     print("뉴스 분석:", f"OpenRouter 무료 모델 ({', '.join(ai.models)})" if ai else "낱말 규칙 (OpenRouter 키 없음)")
     print("실제 기업 조회:", "DART" if dart else "꺼짐 (DART 인증키 없음)")
     try:

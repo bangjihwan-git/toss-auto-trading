@@ -22,8 +22,9 @@ from unittest import mock
 
 from app import report
 from app import strategies as S
+from app.accounts import Accounts
 from app.auth import Auth, set_password
-from app.challenge import Challenge, strength, weekdays
+from app.challenge import strength, weekdays
 from app.engine import Engine, UserError
 from app.evaluate import evaluate
 from app import scheduler
@@ -493,11 +494,181 @@ class Recovery(unittest.TestCase):
             self.assertIn("--set-password", out.stderr.decode("utf-8"))  # 비밀번호 없이는 밖에 열지 않는다
 
 
+class ManyAccounts(unittest.TestCase):
+    def begin(self, *made, db=None):
+        e = new(0)
+        book = Accounts(e, db)
+        return e, book, [book.create({"style": s, "market": m, "amount": 1000000, "goal": 10**8, "days": 365}) for s, m in made]
+
+    def test_each_account_keeps_its_style_and_market(self):
+        e, _, made = self.begin(("buffett", "KR"), ("buffett", "US"), ("lynch", "ALL"), ("trend", "US"), ("goal", "KR"), ("goal", "US"))
+        for _ in range(30):
+            e.src.advance()
+            e.run_cycle()
+        for a in made:
+            rows = a.s.rows("SELECT strategy,symbol,cash_krw FROM trades")
+            self.assertTrue(rows, a.info["name"])
+            self.assertEqual({r["strategy"] for r in rows}, {"challenge" if a.info["style"] == "goal" else a.info["style"]})
+            if a.info["market"] != "ALL":
+                self.assertEqual({r["symbol"][:2] for r in rows}, {a.info["market"]})
+            self.assertGreaterEqual(a.s.cash(), 0)
+        self.assertEqual((e.s.principal(), e.s.positions()), (0, {}))
+        self.assertEqual([a["id"] for a in e.state()["accounts"]], [a.info["id"] for a in made])
+
+    def test_day_count(self):
+        e, book, _ = self.begin()
+        for _ in range(3):
+            e.src.advance()
+        a = book.create({"style": "lynch", "market": "KR", "amount": 100000})
+        e.run_cycle()
+        x = e.state()["accounts"][0]
+        self.assertEqual((x["nth"], x["sessions"], x["from"], x["next_report"]), (1, 0, e.src.day(), {"left": 7, "label": "1주"}))
+        for _ in range(5):  # 주말을 지나 달력으로는 7일이 흐른다
+            e.src.advance()
+            e.run_cycle()
+        x = e.state()["accounts"][0]
+        self.assertEqual((x["nth"], x["sessions"], x["next_report"]), (8, 5, {"left": 23, "label": "1개월"}))
+        self.assertTrue(any(a.info["name"] in n["title"] and "1주" in n["title"] for n in e.state()["notices"]))
+
+    def test_new_account_starts_at_once(self):
+        e, book, (old,) = self.begin(("buffett", "US"))
+        a = book.begin({"style": "lynch", "market": "US", "amount": 1000000})
+        self.assertTrue(a.s.positions())
+        self.assertEqual(old.s.positions(), {})  # 새 계좌만 점검한다
+        n = len(a.s.rows("SELECT * FROM trades"))
+        e.run_cycle()
+        self.assertEqual(len(a.s.rows("SELECT * FROM trades")), n)  # 같은 날 두 번 사지 않는다
+        e.src.outage(True)
+        b = book.begin({"style": "lynch", "market": "US", "amount": 1000000})
+        self.assertEqual(b.s.positions(), {})
+        e.src.outage(False)
+        e.set_stop(True)
+        self.assertEqual(book.begin({"style": "lynch", "market": "US", "amount": 1000000}).s.positions(), {})
+
+    def test_watch_list_tells_the_truth(self):
+        """살 수 있다고 한 기업은 다음 점검에서 사고, 아니라고 한 기업은 사지 않는다."""
+        for amount in (100000, 1000000):
+            for style in (*S.CARDS, "goal"):
+                for market in ("KR", "US", "ALL"):
+                    e = new(0)
+                    a = Accounts(e).create({"style": style, "market": market, "amount": amount, "goal": 10**8, "days": 365})
+                    before = {x["symbol"]: x for x in e.state()["accounts"][0]["watch"]}
+                    e.run_cycle()
+                    bought = {s for _, s in a.s.positions()}
+                    ready = {s for s, x in before.items() if x["state"] == "ready"}
+                    self.assertLessEqual(bought, ready, (style, market, amount))
+                    self.assertEqual(bool(bought), bool(ready), (style, market, amount))
+                    after = e.state()["accounts"][0]
+                    self.assertEqual({x["symbol"] for x in after["watch"] if x["state"] == "held"}, bought)
+                    self.assertTrue(all(x["why"] for x in after["watch"] if x["state"] == "wait"))
+                    self.assertTrue(after["method"]["buy"] and after["method"]["sell"])
+
+    def test_news_follows_holdings(self):
+        e, _, made = self.begin(("buffett", "KR"), ("trend", "US"))
+        self.assertEqual(e.state()["news"], [])
+        e.run_cycle()
+        e.save_holding("KR-D", 1, 5000)
+        st = e.state()
+        held = {s for a in made for _, s in a.s.positions()} | {"KR-D"}
+        self.assertEqual({x["symbol"] for x in st["news"]}, held)
+        d = next(x for x in st["news"] if x["symbol"] == "KR-D")
+        self.assertEqual((d["owners"], d["market"]), (["직접 산 종목"], "KR"))
+        self.assertTrue(d["items"] and all(set(n) >= {"title", "date", "tone", "source"} for n in d["items"]))
+
+    def test_problem_in_one_account_stays_there(self):
+        e, _, (a, b) = self.begin(("buffett", "US"), ("lynch", "US"))
+        a.reconcile = mock.Mock(side_effect=ValueError("x"))
+        self.assertEqual(e.run_cycle(), "ok")
+        self.assertTrue(b.s.positions())
+        e, _, (a, b) = self.begin(("buffett", "US"), ("lynch", "US"))
+        e.s.set("v_fill", "lost")
+        self.assertEqual(e.run_cycle(), "mismatch")  # 자동 실행이 다시 확인하도록 알린다
+        e.s.set("v_fill", "normal")
+        self.assertEqual(e.run_cycle(), "ok")
+
+    def test_loss_and_approval_are_per_account(self):
+        e, book, (a, b) = self.begin(("buffett", "US"), ("trend", "KR"))
+        e.save_settings({"mode": "approve"}, {})
+        e.run_cycle()
+        p = next(x for x in e.state()["accounts"] if x["id"] == a.info["id"])["proposals"][0]
+        book.get(a.info["id"]).decide(p["id"], "approve")
+        self.assertTrue(a.s.positions())
+        self.assertEqual(b.s.positions(), {})
+        a.s.set("halted", True)
+        book.get(a.info["id"]).resume()
+        self.assertFalse(a.s.get("halted"))
+
+    def test_stop_covers_every_account(self):
+        e, book, (a,) = self.begin(("buffett", "US"))
+        e.set_stop(True)
+        later = book.create({"style": "lynch", "market": "US", "amount": 100000})
+        e.run_cycle()
+        self.assertEqual((a.s.positions(), later.s.positions()), ({}, {}))
+        e.set_stop(False)
+        e.run_cycle()
+        self.assertTrue(a.s.positions() and later.s.positions())
+
+    def test_saved_and_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "p.db"
+            def start():
+                e = Engine(s := Store(db), VirtualSource(s))
+                return e, Accounts(e, db)
+            e, book = start()
+            a = book.create({"style": "buffett", "market": "US", "amount": 1000000, "name": "  내   계좌 "})
+            b = book.create({"style": "goal", "market": "US", "amount": 100000, "goal": 10**8, "days": 365, "name": "내 계좌"})
+            self.assertEqual((a.info["name"], b.info["name"]), ("내 계좌", "내 계좌 2"))
+            e.run_cycle()
+            held = a.s.positions().keys()
+            for x in (a, b, e):
+                x.s.db.close()
+            e, book = start()
+            self.assertEqual(e.accounts[a.info["id"]].s.positions().keys(), held)
+            self.assertEqual(e.accounts[b.info["id"]].status(), "running")
+            book.remove(a.info["id"])
+            self.assertEqual(len(e.state()["accounts"]), 1)
+            self.assertTrue((Path(d) / a.info["file"]).exists())  # 기록은 남는다
+            with self.assertRaises(UserError):
+                book.get(a.info["id"])
+            for x in (e.accounts[b.info["id"]], e):
+                x.s.db.close()
+            self.assertEqual(len(start()[0].accounts), 1)
+
+    def test_old_challenge_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            db, old = Path(d) / "p.db", Store(Path(d) / "p-challenge.db")
+            for k, v in {"plan": {"start": "100000", "goal": "100000000", "days": 365, "from": "2026-01-05"}, "high": "100000", "status": "running"}.items():
+                old.set(k, v)
+            old.run("INSERT INTO deposits(ts,amount) VALUES('','100000')")
+            old.db.close()
+            e = Engine(s := Store(db), VirtualSource(s))
+            Accounts(e, db)
+            self.assertEqual(e.state()["accounts"][0]["goal"]["status"], "running")
+            for x in (*e.accounts.values(), e):
+                x.s.db.close()
+
+    def test_bad_input_leaves_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "p.db"
+            e = Engine(s := Store(db), VirtualSource(s))
+            book = Accounts(e, db)
+            good = {"style": "lynch", "market": "KR", "amount": 100000}
+            for bad in ({"style": "x"}, {"market": "JP"}, {"amount": 9999}, {"amount": "x"}, {"style": "goal"}):
+                with self.assertRaises(UserError):
+                    book.create({**good, **bad})
+            self.assertEqual((e.accounts, len(list(Path(d).glob("*account*")))), ({}, 0))
+            s.db.close()
+        e, book, _ = self.begin()
+        for _ in range(12):
+            book.create(good)
+        with self.assertRaisesRegex(UserError, "12개"):
+            book.create(good)
+
+
 class GoalChallenge(unittest.TestCase):
     def begin(self, amount=100000, goal=100000000, days=365, main=0):
         e = new(main)
-        c = Challenge(e)
-        c.start(amount, goal, days)
+        c = Accounts(e).create({"style": "goal", "market": "ALL", "amount": amount, "goal": goal, "days": days})
         return e, c
 
     def test_money_is_kept_apart(self):
@@ -525,7 +696,7 @@ class GoalChallenge(unittest.TestCase):
                     break
             self.assertEqual(c.s.principal(), 100000)  # 돈을 더 넣지 않는다
             self.assertEqual((c.status(), c.s.positions(), c.open_orders()), ("ended", {}, []))
-            self.assertFalse(e.s.rows("SELECT * FROM events WHERE msg LIKE '%도전 점검 중 오류%'"))
+            self.assertFalse(e.s.rows("SELECT * FROM events WHERE msg LIKE '%점검 중 오류%'"))
             self.assertIn("끝났습니다", e.state()["notices"][0]["body"])
 
     def test_concentrates_when_behind(self):
@@ -559,7 +730,7 @@ class GoalChallenge(unittest.TestCase):
             e.src.advance()
             c.s.set("high", "100000")
         self.assertEqual(c.s.rows("SELECT * FROM trades"), [])
-        self.assertEqual(e.state()["challenge"]["guard"], 2)
+        self.assertEqual(e.state()["accounts"][0]["goal"]["guard"], 2)
         self.assertEqual(sum("멈췄습니다" in n["title"] for n in e.state()["notices"]), 1)
         c.resume()
         e.run_cycle()
@@ -611,28 +782,22 @@ class GoalChallenge(unittest.TestCase):
         stops = [t for t in c.s.rows("SELECT * FROM trades WHERE side='SELL'") if json.loads(t["reason"])["exit"] == "stop"]
         self.assertTrue(stops)
 
-    def test_ends_by_goal_or_user_and_can_restart(self):
-        with tempfile.TemporaryDirectory() as d:
-            e = new(0)
-            c = Challenge(e, str(Path(d) / "c.db"))
-            c.start(100000, 100001, 365)
-            for _ in range(60):
-                e.src.advance()
-                e.run_cycle()
-                if c.status() == "ended":
-                    break
-            self.assertEqual(e.state()["challenge"]["why"], "목표 금액에 도달했습니다")
-            c.start(50000, 1000000, 30)
-            self.assertEqual((c.s.principal(), c.s.rows("SELECT * FROM trades")), (50000, []))
-            self.assertEqual(len(list(Path(d).glob("c-*.db"))), 1)  # 지난 기록은 남는다
-            with self.assertRaisesRegex(UserError, "이미"):
-                c.start(50000, 1000000, 30)
-            e.run_cycle(("US",))
-            c.quit()
+    def test_ends_by_goal_or_user(self):
+        e, c = self.begin(goal=100001)
+        for _ in range(60):
             e.src.advance()
             e.run_cycle()
-            self.assertEqual((c.status(), c.s.positions()), ("ended", {}))
-            c.s.db.close()
+            if c.status() == "ended":
+                break
+        self.assertEqual(e.state()["accounts"][0]["goal"]["why"], "목표 금액에 도달했습니다")
+        e, c = self.begin()
+        e.run_cycle(("US",))
+        c.quit()
+        e.src.advance()
+        e.run_cycle()
+        self.assertEqual((c.status(), c.s.positions()), ("ended", {}))
+        with self.assertRaises(UserError):
+            e.book.deposit(c.info["id"], 1000)  # 도전에는 돈을 더 넣지 않는다
 
     def test_stop_and_bad_input(self):
         e, c = self.begin()
@@ -644,8 +809,7 @@ class GoalChallenge(unittest.TestCase):
         self.assertTrue(c.s.rows("SELECT * FROM trades"))
         for args in ((9999, 10**8, 365), (100000, 100000, 365), (100000, 10**8, 5), ("x", 10**8, 365), (100000, 10**8, "365")):
             with self.assertRaises(UserError):
-                Challenge(new(0)).start(*args)
-        self.assertEqual(Challenge(new(0)).main.state()["challenge"], {"status": "none"})
+                self.begin(*args)
         self.assertEqual(strength({"price": D(1), "news": None})[0], None)
 
     def test_error_does_not_stop_main_account(self):
@@ -653,7 +817,7 @@ class GoalChallenge(unittest.TestCase):
         c._trade = mock.Mock(side_effect=ValueError("x"))
         self.assertEqual(e.run_cycle(), "ok")
         self.assertTrue(e.s.positions())
-        self.assertTrue(e.s.rows("SELECT * FROM notices WHERE title LIKE '목표 도전%'"))
+        self.assertTrue(e.s.rows("SELECT * FROM notices WHERE title LIKE '[목표 도전%'"))
 
 
 class Login(unittest.TestCase):

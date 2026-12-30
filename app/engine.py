@@ -68,7 +68,7 @@ class Engine:
         self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
         self.ai_lock = threading.Lock()
         self.dart, self.dart_lock = dart, threading.Lock()  # 실제 기업 조회. 모의 매매에는 쓰지 않는다
-        self.extra = None  # 따로 도는 목표 도전 계좌
+        self.accounts = {}  # 투자법마다 따로 도는 모의 계좌 (accounts.py)
         self.tick_at = None  # 자동 실행이 마지막으로 정상으로 돈 때
         self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
 
@@ -396,6 +396,10 @@ class Engine:
     def open_orders(self):
         return self.s.rows("SELECT * FROM orders WHERE status IN('NEW','PENDING','PARTIAL_FILLED','UNKNOWN') ORDER BY id")
 
+    def unsure(self):
+        """결과를 아직 모르는 주문이 있는지."""
+        return any(o["status"] == "UNKNOWN" for o in self.open_orders())
+
     def free_cash(self):
         """아직 체결되지 않은 매수 주문에 묶인 돈을 뺀 현금."""
         locked = D(0)
@@ -514,7 +518,7 @@ class Engine:
         return got["status"]
 
     def _sync_orders(self, companies):
-        """기다리는 주문을 확인한다. 긴급 정지 중에는 새로 보내지 않고 남은 수량을 취소한다."""
+        """기다리는 주문을 확인한다. 매매를 멈춘 동안에는 새로 보내지 않고 남은 수량을 취소한다."""
         stopped = self.s.get("stopped", False)
         for o in self.open_orders():
             c = companies.get(o["symbol"])
@@ -654,12 +658,17 @@ class Engine:
         """점검 한 번. 결과는 ok, error, stopped, mismatch 중 하나다."""
         with self.lock:
             result = self._cycle(markets)
-            if self.extra and result != "error":
+            if result == "error":
+                return result
+            if result == "ok" and self.unsure():
+                result = "mismatch"
+            for a in list(self.accounts.values()):
                 try:
-                    self.extra.cycle(self._seen, markets)
-                except Exception as x:  # 도전 계좌의 문제로 기존 점검까지 실패하지 않게 한다
-                    self.s.event("alert", f"목표 도전 점검 중 오류 ({type(x).__name__})")
-                    self.notify(f"challenge-error-{self.src.day()}", "목표 도전을 점검하지 못했습니다", "기존 투자법은 정상으로 점검했습니다.")
+                    if (a.cycle(self._seen, markets) == "mismatch" or a.unsure()) and result == "ok":
+                        result = "mismatch"  # 자동 실행이 내일까지 기다리지 않고 곧 다시 확인하게 한다
+                except Exception as x:  # 한 계좌의 문제로 다른 계좌까지 멈추지 않게 한다
+                    self.s.event("alert", f"‘{a.info['name']}’ 점검 중 오류 ({type(x).__name__})")
+                    a.notify(f"error-{self.src.day()}", "이 계좌를 점검하지 못했습니다", "다른 계좌는 정상으로 점검했습니다.")
             return result
 
     def _cycle(self, markets):
@@ -673,7 +682,7 @@ class Engine:
             day, auto = self.src.day(), conf["mode"] == "auto"
             self._sync_orders(companies)
             if self.s.get("stopped", False):
-                self.s.event("warn", "긴급 정지 상태라 매매를 건너뛰었습니다")
+                self.s.event("warn", "매매를 멈춘 상태라 건너뛰었습니다")
                 self.snapshot(companies)
                 return "stopped"
             if self.reconcile(companies):
@@ -842,7 +851,7 @@ class Engine:
                 raise UserError("선택할 수 없는 항목입니다")
             if choice in ("add", "sell", "approve"):
                 if self.s.get("stopped", False):
-                    raise UserError("긴급 정지 상태에서는 매매할 수 없습니다")
+                    raise UserError("매매를 모두 멈춘 상태입니다. 먼저 다시 시작하세요")
                 if self.s.get("mismatch"):
                     raise UserError("계좌 잔고와 기록이 달라 매매할 수 없습니다. 먼저 잔고를 확인하세요")
                 c = self._fresh().get(p["symbol"])
@@ -891,9 +900,9 @@ class Engine:
                     self._sync_orders(self._seen or self.companies())
                 except SourceError:
                     pass  # 시세가 없어도 정지는 유지된다. 남은 주문은 연결된 뒤 취소한다
-            if self.extra:
-                self.extra.set_stop(on)
-            self.s.event("alert" if on else "info", "긴급 정지했습니다" if on else "긴급 정지를 풀었습니다")
+            for a in self.accounts.values():
+                a.set_stop(on)
+            self.s.event("alert" if on else "info", "모든 매매를 멈췄습니다" if on else "매매를 다시 시작했습니다")
 
     def save_holding(self, symbol, qty, avg_price):
         with self.lock:
@@ -956,6 +965,56 @@ class Engine:
                         x["companies"].append(c["name"])
         return sorted(out.values(), key=lambda x: (-x["tone"], -x["count"]))
 
+    def money(self, cs):
+        """계좌 하나의 돈, 보유 종목, 기록."""
+        conf, cards = self.settings()
+        equity = self.equity(cs)
+        program = []
+        for (k, sym), p in self.s.positions().items():
+            c = cs.get(sym)
+            why = p["reason"] if k in S.CARDS else None
+            program.append(self._holding(
+                cs, sym, p["qty"], p["cost_krw"], self.value(p["qty"], c) if c else None, p["cost_native"] / p["qty"],
+                evaluate(c, cards, conf["buy_score"], conf["sell_score"], why) if c else None,
+                strategy=self.label(k), since=p["since"], reason=p["reason"]["summary"]))
+        names = {k: v["name"] for k, v in S.CARDS.items()} | {"challenge": "목표 도전"}
+        return {
+            "equity": f"{equity:.0f}", "cash": f"{self.s.cash():.0f}", "principal": f"{self.s.principal():.0f}",
+            "return_pct": f"{-self.loss_pct(equity):.2f}", "halted": self.s.get("halted", False),
+            "mismatch": [cs[s]["name"] if s in cs else s for s in self.s.get("mismatch") or []],
+            "open_orders": [{"name": cs[o["symbol"]]["name"] if o["symbol"] in cs else o["symbol"],
+                             "side": o["side"], "status": o["status"]} for o in self.open_orders()],
+            "reports": [{"label": label, **x} for days, label in report.PERIODS if (x := report.build(self.s, days, names))],
+            "decisions": report.review(self.s, cs, self.src.day()), "program": program,
+            "proposals": [{**p, "body": json.loads(p["body"]), "strategy": self.label(p["strategy"])}
+                          for p in self.s.rows("SELECT * FROM proposals WHERE status='pending' ORDER BY id")],
+            "trades": self.s.rows("SELECT ts,msg FROM events WHERE level='trade' ORDER BY id DESC LIMIT 60"),
+            "events": self.s.rows("SELECT ts,msg FROM events WHERE level<>'trade' ORDER BY id DESC LIMIT 60"),
+            "history": report.curve(self.s),
+        }
+
+    def _holding(self, cs, sym, qty, cost, val, avg, ev, **extra):
+        c = cs.get(sym)
+        return {"symbol": sym, "name": c["name"] if c else sym, "market": c["market"] if c else "", "qty": str(qty),
+                "avg": f"{avg:.2f}", "price": str(c["price"]) if c else None, "currency": c["currency"] if c else "",
+                "value": f"{val:.0f}" if val is not None else None,
+                "pnl_pct": f"{(val / cost - 1) * 100:.2f}" if val is not None and cost else None, "evaluation": ev, **extra}
+
+    def held_news(self, cs, manual, accounts):
+        """갖고 있는 종목의 뉴스만 종목별로 모은다. 많은 계좌가 가진 종목부터 보여준다."""
+        owners = {h["symbol"]: ["직접 산 종목"] for h in manual}
+        for a in accounts:
+            for h in a["program"]:
+                owners.setdefault(h["symbol"], []).append(a["name"])
+        out = []
+        for sym, who in owners.items():
+            if sym in cs:
+                c = cs[sym]
+                items = [{k: n[k] for k in ("title", "source", "url", "date", "tone", "themes")} for n in c.get("news") or []]
+                out.append({"symbol": sym, "name": c["name"], "market": c["market"], "owners": list(dict.fromkeys(who)),
+                            "items": sorted(items, key=lambda n: n["date"], reverse=True)[:SHOWN]})
+        return sorted(out, key=lambda x: (-len(x["owners"]), x["name"]))
+
     def state(self):
         with self.lock:
             conf, cards = self.settings()
@@ -963,79 +1022,54 @@ class Engine:
                 cs, offline = self.companies(), False
             except SourceError:
                 cs, offline = self._seen, True
-            equity, cands = self.equity(cs), self.candidates(cs)
-
-            def holding(sym, qty, cost, val, avg, ev, **extra):
-                return {"symbol": sym, "name": cs[sym]["name"] if sym in cs else sym, "qty": str(qty),
-                        "avg": f"{avg:.2f}", "price": str(cs[sym]["price"]) if sym in cs else None,
-                        "currency": cs[sym]["currency"] if sym in cs else "",
-                        "value": f"{val:.0f}" if val is not None else None,
-                        "pnl_pct": f"{(val / cost - 1) * 100:.2f}" if val is not None and cost else None,
-                        "evaluation": ev, **extra}
-
-            program = []
-            for (k, sym), p in self.s.positions().items():
-                c = cs.get(sym)
-                program.append(holding(
-                    sym, p["qty"], p["cost_krw"], self.value(p["qty"], c) if c else None,
-                    p["cost_native"] / p["qty"],
-                    evaluate(c, cards, conf["buy_score"], conf["sell_score"], p["reason"]) if c else None,
-                    strategy=S.CARDS[k]["name"], since=p["since"], reason=p["reason"]["summary"]))
+            cands, own = self.candidates(cs), self.money(cs)
+            accounts = [a.view(cs) for a in self.accounts.values()]
+            if self.s.principal():  # 계좌를 나누기 전 버전에서 쓰던 기록
+                first = self.s.rows("SELECT MIN(day) d FROM equity WHERE principal<>'0'")[0]["d"] or self.src.day()
+                accounts.insert(0, {**own, "id": "main", "name": "여러 투자법 섞기", "style": "mix", "style_name": "여러 투자법",
+                                    "market": "ALL", "from": first, "next_report": None,
+                                    "sessions": len(self.s.rows("SELECT 1 FROM equity WHERE day>?", first)),
+                                    "nth": (date.fromisoformat(self.src.day()) - date.fromisoformat(first)).days + 1})
             manual = []
             for h in self.s.rows("SELECT * FROM manual_holdings ORDER BY symbol"):
                 c, qty, avg = cs.get(h["symbol"]), D(h["qty"]), D(h["avg_price"])
                 fx = self.src.fx() if c and c["currency"] == "USD" else 1
-                manual.append(holding(h["symbol"], qty, qty * avg * fx, self.value(qty, c) if c else None, avg,
-                                      evaluate(c, cards, conf["buy_score"], conf["sell_score"]) if c else None,
-                                      source=h["source"]))
+                manual.append(self._holding(cs, h["symbol"], qty, qty * avg * fx, self.value(qty, c) if c else None, avg,
+                                            evaluate(c, cards, conf["buy_score"], conf["sell_score"]) if c else None,
+                                            source=h["source"]))
             w = self.weights(cands)
             today, last = self.src.day(), self.s.get("last_runs", {})
             later = (date.fromisoformat(today) + timedelta(days=14)).isoformat()
-            mine = {x["symbol"] for x in program + manual}
-            names = {k: v["name"] for k, v in S.CARDS.items()}
+            mine = {x["symbol"] for x in own["program"] + manual} | {x["symbol"] for a in accounts for x in a["program"]}
             at = datetime.now().astimezone()
             _, diff = self._direct()
             return {
-                "source": self.src.name, "day": self.src.day(), "equity": f"{equity:.0f}",
-                "cash": f"{self.s.cash():.0f}", "principal": f"{self.s.principal():.0f}",
-                "return_pct": f"{-self.loss_pct(equity):.2f}",
-                "stopped": self.s.get("stopped", False), "halted": self.s.get("halted", False),
-                "settings": conf,
+                **own, "accounts": accounts, "news": self.held_news(cs, manual, accounts),
+                "source": self.src.name, "day": today, "stopped": self.s.get("stopped", False), "settings": conf,
                 "offline": offline, "autorun": self.s.get("autorun", "off"),
                 "stalled": self.tick_at is not None and time.monotonic() - self.tick_at > 180,
                 "last_ok": self.s.get("last_ok"), "last_error": self.s.get("last_error"),
                 "next_runs": {scheduler.NAMES[m]: scheduler.next_run(m, at, last, self.src.closed) for m in ("KR", "US")},
-                "mismatch": [cs[s]["name"] if s in cs else s for s in self.s.get("mismatch") or []],
                 "unimported": 0 if self.s.get("import_on", False) else sum(q > 0 for q in diff.values()),
-                "open_orders": [{"name": cs[o["symbol"]]["name"] if o["symbol"] in cs else o["symbol"],
-                                 "side": o["side"], "status": o["status"]} for o in self.open_orders()],
                 "themes": self.themes(cs), "exposure": self.exposure(cs),
-                "upcoming": sorted(({"name": c["name"], "day": c["next_earnings"], "held": c["symbol"] in mine}
+                "upcoming": sorted(({"symbol": c["symbol"], "name": c["name"], "day": c["next_earnings"], "held": c["symbol"] in mine}
                                     for c in cs.values() if today <= c["next_earnings"] <= later),
                                    key=lambda x: (not x["held"], x["day"])),
-                "reports": [{"label": label, **x} for days, label in report.PERIODS
-                            if (x := report.build(self.s, days, names))],
-                "decisions": report.review(self.s, cs, today),
                 "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
-                "connections": [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"], ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
+                "connections": [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"],
+                                ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
                                 ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
-                "challenge": self.extra.view(cs) if self.extra else None,
                 "dart": {"on": bool(self.dart), "items": self.real_companies(cards)},
                 "ai": {"on": bool(self.ai), "models": self.ai.models if self.ai else [], "calls": self.ai_calls()[1],
                        "error": self.s.get("ai_error") if self.ai else None,
                        "read": [sum(n["by"] != self.rules.name for c in cs.values() for n in c["news"]),
                                 sum(len(c["news"]) for c in cs.values())]},
                 "test": {"fill": self.broker.scenario(), "outage": self.s.get("v_outage", False)},
-                "stocks": [{"symbol": x["symbol"], "name": x["name"], "currency": x["currency"],
+                "stocks": [{"symbol": x["symbol"], "name": x["name"], "currency": x["currency"], "market": x["market"],
                             "price": str(x["price"])} for x in cs.values()],
                 "cards": [{"key": k, "name": v["name"], "desc": v["desc"], **cards[k],
                            "share": f"{w.get(k, D(0)) * 100:.0f}",
                            "rules": [{"id": S.rule_id(i), "label": r[1], "op": r[2], "unit": r[5]}
                                      for i, r in enumerate(v["rules"])]} for k, v in S.CARDS.items()],
-                "candidates": [x for x in cands if x["pass"]], "program": program, "manual": manual,
-                "proposals": [{**p, "body": json.loads(p["body"]), "strategy": S.CARDS[p["strategy"]]["name"]}
-                              for p in self.s.rows("SELECT * FROM proposals WHERE status='pending' ORDER BY id")],
-                "trades": self.s.rows("SELECT ts,msg FROM events WHERE level='trade' ORDER BY id DESC LIMIT 60"),
-                "events": self.s.rows("SELECT ts,msg FROM events WHERE level<>'trade' ORDER BY id DESC LIMIT 60"),
-                "history": report.curve(self.s),
+                "candidates": [x for x in cands if x["pass"]], "manual": manual,
             }

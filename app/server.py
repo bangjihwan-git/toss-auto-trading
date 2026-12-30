@@ -7,6 +7,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .accounts import Accounts
 from .auth import COOKIE, KEEP
 from .engine import UserError
 from .store import now
@@ -25,6 +26,7 @@ class Server(ThreadingHTTPServer):
 
 
 def make(engine, port, allow_host=None, auth=None):
+    book = getattr(engine, "book", None) or Accounts(engine)
     allow_host = (allow_host or "").lower().removeprefix("https://").rstrip("/")
 
     def practice():
@@ -43,10 +45,11 @@ def make(engine, port, allow_host=None, auth=None):
         engine.run_cycle()
 
     def held():
-        pos = engine.s.positions()
-        if not pos:
-            raise UserError("프로그램이 산 종목이 있어야 시험할 수 있습니다")
-        return next(iter(pos))[1], next(iter(pos.values()))
+        """보유 종목이 있는 첫 계좌, 종목, 보유 정보."""
+        for a in (*engine.accounts.values(), engine):
+            for (_, sym), p in a.s.positions().items():
+                return a, sym, p
+        raise UserError("모의 계좌에 산 종목이 있어야 시험할 수 있습니다")
 
     def test(b):
         """가상 상황 시험. 실제 연결을 붙이면 이 기능은 뺀다."""
@@ -56,26 +59,31 @@ def make(engine, port, allow_host=None, auth=None):
             engine.src.shock(20)
             engine.run_cycle()
         elif kind == "split":
-            engine.src.add_action("split", held()[0], 5)
+            engine.src.add_action("split", held()[1], 5)
         elif kind == "dividend":
-            sym = held()[0]
+            sym = held()[1]
             engine.src.add_action("dividend", sym, "0.5" if sym.startswith("US") else "100")
         elif kind == "outage":
             engine.src.outage(b.get("on") is True)
             engine.run_cycle()
         elif kind == "outside":
-            sym, p = held()
-            direct = engine.broker.holdings()[sym]["qty"] - sum(
-                (x["qty"] for (_, s), x in engine.s.positions().items() if s == sym), 0)
-            engine.broker.sell_outside(sym, direct + p["qty"])
+            a, sym, p = held()
+            direct = a.broker.holdings()[sym]["qty"] - sum((x["qty"] for (_, s), x in a.s.positions().items() if s == sym), 0)
+            a.broker.sell_outside(sym, direct + p["qty"])
             engine.run_cycle()
         elif kind == "fill" and b.get("value") in ("normal", "partial", "reject", "timeout", "lost"):
             engine.s.set("v_fill", b["value"])
         else:
             raise UserError("알 수 없는 시험입니다")
 
+    def quit_goal(key):
+        a = book.get(key)
+        if not hasattr(a, "quit"):
+            raise UserError("목표 도전 계좌가 아닙니다")
+        a.quit()
+
     actions = {
-        "deposit": lambda b: engine.deposit(b.get("amount")),
+        "deposit": lambda b: book.deposit(b.get("account"), b.get("amount")),
         "run": lambda b: engine.run_cycle(),
         "next-day": locked(next_day), "test": locked(test),
         "autorun": lambda b: engine.set_autorun(b.get("mode")),
@@ -83,14 +91,14 @@ def make(engine, port, allow_host=None, auth=None):
         "real-add": lambda b: engine.add_real(b.get("query")),
         "real-refresh": lambda b: engine.refresh_dart(str(b.get("stock"))),
         "real-delete": lambda b: engine.delete_real(b.get("stock")),
-        "challenge-start": lambda b: engine.extra.start(b.get("amount"), b.get("goal"), b.get("days")),
-        "challenge-resume": lambda b: engine.extra.resume(),
-        "challenge-quit": lambda b: engine.extra.quit(),
+        "account-new": lambda b: book.begin(b),
+        "account-remove": lambda b: book.remove(b.get("account")),
+        "account-quit": lambda b: quit_goal(b.get("account")),
         "import": lambda b: engine.import_holdings(),
-        "accept-broker": lambda b: engine.accept_broker(),
+        "accept-broker": lambda b: book.get(b.get("account")).accept_broker(),
         "stop": lambda b: engine.set_stop(b.get("on") is not False),
-        "resume": lambda b: engine.resume(),
-        "decide": lambda b: engine.decide(b.get("id"), b.get("choice")),
+        "resume": lambda b: book.get(b.get("account")).resume(),
+        "decide": lambda b: book.get(b.get("account")).decide(b.get("id"), b.get("choice")),
         "settings": lambda b: engine.save_settings(b.get("settings", {}), b.get("cards", {})),
         "holding": lambda b: engine.save_holding(b.get("symbol", ""), b.get("qty"), b.get("avg_price")),
         "holding-delete": lambda b: engine.delete_holding(b.get("symbol")),

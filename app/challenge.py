@@ -4,14 +4,12 @@
 반대로 투자 금액을 줄이고 멈춘다. 빚은 쓰지 않고 돈을 더 넣지도 않는다.
 아래 숫자는 모두 검증 전 출발값이다.
 """
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal as D
-from pathlib import Path
 
-from . import report
 from . import strategies as S
-from .engine import Engine, UserError, number, positive
-from .store import Store, now
+from .accounts import Account, whole
+from .engine import UserError, number
 
 KEY = "challenge"
 TRAIL = 10        # 산 뒤 가장 높았던 가격보다 이만큼(%) 내리면 판다
@@ -47,60 +45,28 @@ def weekdays(start, end):
     return sum((a + timedelta(days=i)).weekday() < 5 for i in range(1, (b - a).days + 1))
 
 
-class Challenge(Engine):
-    def __init__(self, main, path=":memory:"):
-        super().__init__(Store(path), main.src)
-        self.main, self.lock = main, main.lock
-        main.extra = self
-
-    # ---- 기존 엔진에서 바꿔 쓰는 부분 ----
-    def settings(self):
-        return self.main.settings()  # 수수료와 제외 종목은 같은 값을 쓴다
-
+class Challenge(Account):
     def label(self, strategy):
         return "목표 도전"
-
-    def notify(self, key, title, body):
-        self.main.notify(f"{KEY}-{self.s.get('id')}-{key}", "[목표 도전] " + title, body)
 
     def _today_room(self):
         return self.s.cash()  # 하루 매수 한도 대신 도전 계좌의 돈 전체가 한도다
 
-    def companies(self):
-        return self.main.companies()
-
     # ---- 시작과 끝 ----
-    def start(self, amount, goal, days):
-        with self.lock:
-            if self.status() in ("running", "closing"):
-                raise UserError("이미 도전 중입니다")
-            a, g = positive(amount, "시작 금액"), positive(goal, "목표 금액")
-            if a != a.to_integral_value() or g != g.to_integral_value():
-                raise UserError("금액은 원 단위로 입력하세요")
-            if a < 10000:
-                raise UserError("시작 금액은 10,000원 이상이어야 합니다")
-            if g <= a:
-                raise UserError("목표 금액은 시작 금액보다 커야 합니다")
-            days = number(days, 30, 3650, "기간(일)")
-            if self.status() == "ended":
-                self._archive()
-            with self.s.tx():
-                self.s.set("id", now())
-                self.s.set("plan", {"start": str(a), "goal": str(g), "days": int(days), "from": self.src.day()})
-                self.s.set("stopped", self.main.s.get("stopped", False))
-                self.deposit(str(a))
-                self.s.set("high", str(a))
-                self.s.set("status", "running")
+    @staticmethod
+    def check(b):
+        a, g = Account.check(b), whole(b.get("goal"), "목표 금액")
+        if g <= a:
+            raise UserError("목표 금액은 시작 금액보다 커야 합니다")
+        return a, g, int(number(b.get("days"), 30, 3650, "기간(일)"))
 
-    def _archive(self):
-        """지난 도전 기록은 지우지 않고 이름을 바꿔 남긴다."""
-        path = self.s.path
-        self.s.db.close()
-        if path != ":memory:":
-            p = Path(path)
-            p.rename(p.with_name(f"{p.stem}-{datetime.now():%Y%m%d-%H%M%S-%f}.db"))
-        super().__init__(Store(path), self.main.src)
-        self.lock = self.main.lock
+    def open(self, b):
+        a, g, days = self.check(b)
+        with self.s.tx():
+            self.s.set("plan", {"start": str(a), "goal": str(g), "days": days, "from": self.src.day()})
+            self.deposit(str(a))
+            self.s.set("high", str(a))
+            self.s.set("status", "running")
 
     def quit(self):
         with self.lock:
@@ -139,6 +105,7 @@ class Challenge(Engine):
         return gone, path, next(n for r, n in STEPS if equity >= path * r)
 
     def cycle(self, companies, markets):
+        markets = tuple(m for m in markets if self.mine(m))
         with self.lock:
             if self.status() not in ("running", "closing"):
                 return
@@ -147,7 +114,7 @@ class Challenge(Engine):
             self._sync_orders(companies)
             if self.s.get("stopped", False) or self.reconcile(companies):
                 self.snapshot(companies)
-                return
+                return "mismatch" if self.s.get("mismatch") else None
             plan, equity = self.s.get("plan"), self.equity(companies)
             gone, _, slots = self.pace(equity)
             drop, level = self.guard(equity)
@@ -213,7 +180,7 @@ class Challenge(Engine):
 
         def can(sym):
             c = companies[sym]
-            return sym not in held and sym not in blocked and sym not in conf["excluded"] and (scores[sym][0] or 0) >= BUY \
+            return self.mine(c["market"]) and sym not in held and sym not in blocked and sym not in conf["excluded"] and (scores[sym][0] or 0) >= BUY \
                 and (c["currency"] == "USD" or c["price"] * D("1.01") <= slot)  # 국내는 1주 값이 몫 안에 들어와야 한다
 
         picks = [] if level == 2 else sorted(filter(can, companies), key=lambda s: (-scores[s][0], s))
@@ -245,11 +212,38 @@ class Challenge(Engine):
         return sum((D(t["cost_krw"]) for t in self.s.rows("SELECT cost_krw FROM trades")), D(0))
 
     # ---- 화면 ----
+    def method(self):
+        return {"desc": "정한 기간 안에 큰 목표 금액을 노리는 고위험 실험", "buy": [r[1] for r in RULES], "need": BUY, "sell": [
+            f"산 뒤 가장 높았던 가격보다 {TRAIL}% 내리면 팝니다", f"{HOLD}거래일 안에 {GAIN}% 오르지 않으면 팝니다",
+            f"상승세 점수가 {SELL}점 아래로 내려가면 팝니다"], "money": [
+            "3종목까지 나눠 사고, 목표보다 뒤처지면 2종목에 집중합니다", f"최고점보다 {HALF}% 줄면 자산의 절반까지만 투자합니다",
+            f"최고점보다 {PAUSE}% 줄면 새로 사지 않고 계속할지 묻습니다"]}
+
+    def scored(self, cs):
+        out = []
+        for c in cs.values():
+            if self.mine(c["market"]):
+                score, good = strength(c)
+                out.append((c, score, (score or 0) >= BUY, [{"label": label, "ok": True} for label in good]))
+        return out
+
+    def cannot(self, c, conf):
+        equity = self.equity(self._seen)
+        level = self.guard(equity)[1]
+        slots = 3 if level else self.pace(equity)[2]
+        slot = equity / (2 if level else 1) / slots
+        if self.status() != "running":
+            return "도전이 끝나 사지 않습니다"
+        if level == 2:
+            return "손실이 커서 새로 사지 않습니다"
+        if len(self.s.positions()) >= slots:
+            return f"이미 {slots}종목을 채웠습니다"
+        if c["currency"] == "KRW" and c["price"] * D("1.01") > slot:
+            return f"1주 가격({c['price']:,}원)이 한 종목 몫({slot:,.0f}원)보다 비쌉니다"
+        return None
+
     def view(self, companies):
-        status = self.status()
-        if status == "none":
-            return {"status": status}
-        self._apply_actions(companies)
+        out, status = super().view(companies), self.status()
         plan, equity = self.s.get("plan"), self.equity(companies)
         gone, path, slots = self.pace(equity)
         drop, level = self.guard(equity)
@@ -258,14 +252,7 @@ class Challenge(Engine):
         if status == "running" and left and 0 < equity < D(plan["goal"]):
             need = round((float(D(plan["goal"]) / equity) ** (min(30, left) / left) - 1) * 100)
         cost = self._cost()
-        items = []
-        for (_, sym), p in self.s.positions().items():
-            c = companies.get(sym)
-            val = self.value(p["qty"], c) if c else p["cost_krw"]
-            items.append({"name": c["name"] if c else sym, "value": f"{val:.0f}",
-                          "pnl_pct": f"{(val / p['cost_krw'] - 1) * 100:.2f}"})
-        return {"status": status, "why": ENDS.get(self.s.get("why")), **plan, "equity": f"{equity:.0f}",
-                "return_pct": f"{(equity / D(plan['start']) - 1) * 100:.2f}", "left": left, "path": f"{path:.0f}",
-                "slots": slots, "guard": level, "drop": round(drop, 1), "need": need, "span": min(30, left), "cost": f"{cost:.0f}", "costly": cost >= D(plan["start"]) * COST_CAP / 100, "cash": f"{self.s.cash():.0f}",
-                "mismatch": bool(self.s.get("mismatch")), "positions": items, "history": report.curve(self.s),
-                "trades": self.s.rows("SELECT ts,msg FROM events WHERE level='trade' ORDER BY id DESC LIMIT 20")}
+        return {**out, "goal": {
+            "status": status, "why": ENDS.get(self.s.get("why")), "start": plan["start"], "goal": plan["goal"], "days": plan["days"],
+            "left": left, "path": f"{path:.0f}", "slots": slots, "guard": level, "drop": round(drop, 1), "need": need,
+            "span": min(30, left), "cost": f"{cost:.0f}", "costly": cost >= D(plan["start"]) * COST_CAP / 100}}

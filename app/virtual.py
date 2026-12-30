@@ -52,6 +52,7 @@ def _walk(seed, drift, vol, n):
 
 class VirtualSource:
     name = "가상 데이터"
+    always_open = True  # 새 계좌를 만들면 장 시간을 기다리지 않고 바로 첫 점검을 한다. 실제 시세에서는 False
 
     def __init__(self, store):
         self.s = store
