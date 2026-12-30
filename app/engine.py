@@ -12,6 +12,7 @@ from .dart import DartError
 from .openrouter import BATCH, AIError
 from .evaluate import MIN_COVERAGE, evaluate
 from .store import now
+from .toss import TossError
 from .virtual import BrokerTimeout, SourceError, VirtualAnalyzer, VirtualBroker, VirtualNotifier
 
 DEFAULTS = {
@@ -61,9 +62,9 @@ def positive(v, label):
 
 
 class Engine:
-    def __init__(self, store, source, ai=None, dart=None):
+    def __init__(self, store, source, ai=None, dart=None, broker=None):
         self.s, self.src, self.lock = store, source, threading.RLock()
-        self.broker = VirtualBroker(store, source)
+        self.broker = broker or VirtualBroker(store, source)
         self.rules, self.notifier = VirtualAnalyzer(), VirtualNotifier()
         self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
         self.ai_lock = threading.Lock()
@@ -118,7 +119,7 @@ class Engine:
                     except SourceError:
                         return
                     done = {r["title"] for r in self.s.rows("SELECT title FROM news_ai")}
-                    found = [a["title"] for c in companies.values() for a in c["articles"]]
+                    found = [a["title"] for c in companies.values() for a in c["articles"] or []]
                     found += [a["title"] for w in self._watch() for a in w["data"].get("disclosures", [])[:SHOWN]]
                 titles = list(dict.fromkeys(x for x in found if x not in done))[:BATCH]
                 if not titles:
@@ -253,7 +254,11 @@ class Engine:
         done = {r["title"]: r for r in self.s.rows("SELECT * FROM news_ai")} if self.ai else {}
         for c in companies.values():
             c["news"] = []
-            for a in c.pop("articles"):
+            found = c.pop("articles")
+            if found is None:  # 뉴스를 받을 곳이 없으면 '뉴스 0건'이 아니라 모르는 것으로 둔다
+                c["news"] = None
+                continue
+            for a in found:
                 x = done.get(a["title"])
                 result = json.loads(x["result"]) if x else self.rules.analyze(a["title"])
                 c["news"].append({**a, **result, "by": x["model"] if x else self.rules.name})
@@ -321,7 +326,7 @@ class Engine:
         self.s.set("beat", at.isoformat())
 
     def set_autorun(self, mode):
-        if mode not in ("off", "demo", "schedule"):
+        if mode not in ("off", "schedule") and (mode != "demo" or self.src.live):
             raise UserError("알 수 없는 자동 실행 방식입니다")
         with self.lock:
             self.s.set("autorun", mode)
@@ -453,6 +458,8 @@ class Engine:
         return self._order(cid, strategy, c, "SELL", p["qty"], None, D(0), reason)
 
     def _order(self, cid, strategy, c, side, qty, usd, limit, reason):
+        if c.get("frozen"):  # 장이 닫혔거나 거래가 멈춘 종목은 어떤 경로로도 사고팔지 않는다
+            return False
         # 보내기 전에 먼저 기록한다. 중간에 꺼져도 어떤 주문을 냈는지 알 수 있다
         try:
             self.s.run("INSERT INTO orders(ts,day,client_id,strategy,symbol,side,qty,amount,limit_krw,status,reason)"
@@ -557,6 +564,8 @@ class Engine:
         for (_, sym), p in self.s.positions().items():
             mine[sym] = mine.get(sym, D(0)) + p["qty"]
         held = self.broker.holdings()
+        if held is None:  # 실제 계좌를 아직 읽지 못했다. 빈 계좌로 보지 않는다
+            return None, {}
         return held, {s: held.get(s, {"qty": D(0)})["qty"] - mine.get(s, D(0)) for s in {*held, *mine}}
 
     def reconcile(self, companies):
@@ -570,15 +579,15 @@ class Engine:
             self.notify(f"mismatch-{self.src.day()}-{','.join(bad)}", "계좌 잔고와 기록이 다릅니다",
                         f"{names}: 확인할 때까지 매매를 멈춥니다.")
         self.s.set("mismatch", bad)
-        if self.s.get("import_on", False):
+        if held is not None and self.s.get("import_on", False):
             old = {h["symbol"]: h for h in self.s.rows("SELECT * FROM manual_holdings")}
             for sym, q in diff.items():
                 h = old.get(sym)
                 if q <= 0:
                     if h and h["source"] == "toss":
                         self.s.run("DELETE FROM manual_holdings WHERE symbol=?", sym)
-                elif not h or h["source"] != "toss" or D(h["qty"]) != q:
-                    avg = self._direct_avg(sym, held[sym], q) if not h or h["source"] != "toss" else D(h["avg_price"])
+                elif not h or h["source"] != "toss" or D(h["qty"]) != q or self.src.live:
+                    avg = held[sym]["avg"] if self.src.live else self._direct_avg(sym, held[sym], q) if not h or h["source"] != "toss" else D(h["avg_price"])
                     self.s.run("INSERT OR REPLACE INTO manual_holdings(symbol,qty,avg_price,source) VALUES(?,?,?,'toss')",
                                sym, str(q), str(avg))
         return bad
@@ -590,10 +599,36 @@ class Engine:
         return (rest / q if rest > 0 else h["avg"]).quantize(D("0.0001"))
 
     def import_holdings(self):
+        if self.src.live:
+            try:
+                self.broker.refresh()  # 받는 동안 self.lock을 잡지 않는다
+            except TossError as x:
+                raise UserError(str(x))
         with self.lock:
             self.s.set("import_on", True)
-            self.reconcile(self._fresh())
-            self.s.event("info", "가상 토스 계좌의 보유 종목을 불러왔습니다")
+            self.reconcile(self._seen if self.src.live else self._fresh())
+            self.s.event("info", f"{self.broker.name.split(' (')[0]}의 보유 종목을 불러왔습니다")
+
+    def wanted(self):
+        """순위와 상관없이 시세가 꼭 필요한 종목."""
+        with self.lock:
+            out = {h["symbol"] for h in self.s.rows("SELECT symbol FROM manual_holdings")} | \
+                  {w["stock"] for w in self.s.rows("SELECT stock FROM dart_watch")}
+            for a in (self, *self.accounts.values()):
+                out |= {sym for _, sym in a.s.positions()} | {o["symbol"] for o in a.open_orders()}
+            return out
+
+    def feed(self):
+        """실제 자료를 조금씩 새로 받는다. 자동 실행과 다른 스레드에서 돈다."""
+        self.src.refresh()
+        if time.time() - self.broker.tried > 300:
+            try:
+                changed = self.broker.refresh()
+            except TossError:
+                return  # 이전 잔고를 그대로 두고 화면의 연결 상태에 오류를 보여준다
+            if changed:
+                with self.lock:
+                    self.reconcile(self._seen)
 
     def accept_broker(self):
         """계좌 잔고를 맞는 것으로 보고 부족한 만큼 현재가로 판 것으로 기록한다."""
@@ -857,6 +892,8 @@ class Engine:
                 c = self._fresh().get(p["symbol"])
                 if not c:
                     raise UserError("현재 시세가 없어 처리할 수 없습니다")
+                if c.get("frozen"):
+                    raise UserError("지금은 장이 닫혔거나 거래가 멈춘 종목입니다. 장이 열린 뒤 다시 누르세요")
                 k, cid = p["strategy"], f"proposal-{pid}"
                 if choice == "sell" or p["kind"] == "sell":
                     reason = body.get("reason") or {"strategy": k, "summary": "손실 점검 후 직접 매도 선택"}
@@ -905,9 +942,15 @@ class Engine:
             self.s.event("alert" if on else "info", "모든 매매를 멈췄습니다" if on else "매매를 다시 시작했습니다")
 
     def save_holding(self, symbol, qty, avg_price):
+        sym = str(symbol).strip().upper()
+        if self.src.live:
+            try:
+                if not (sym.isascii() and sym.replace(".", "").replace("-", "").isalnum() and self.src.add(sym)):
+                    raise UserError("토스에서 찾지 못한 종목입니다. 국내는 6자리 종목코드, 미국은 영문 코드로 입력하세요")
+            except TossError as x:
+                raise UserError(str(x))
         with self.lock:
-            sym = str(symbol).strip().upper()
-            if sym not in self._fresh():
+            if not self.src.live and sym not in self._fresh():
                 raise UserError(f"{sym or '빈 종목코드'}은(는) 지금 데이터에 없는 종목입니다")
             self.s.run("INSERT OR REPLACE INTO manual_holdings VALUES(?,?,?,'manual')", sym,
                        str(positive(qty, "수량")), str(positive(avg_price, "평균 매수가")))
@@ -1015,6 +1058,16 @@ class Engine:
                             "items": sorted(items, key=lambda n: n["date"], reverse=True)[:SHOWN]})
         return sorted(out, key=lambda x: (-len(x["owners"]), x["name"]))
 
+    def _sources(self):
+        if not self.src.live:
+            return [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"]]
+        bad = self.src.reports_error()
+        return [["시세·환율·휴장일", self.src.error or "토스 (정상)"],
+                ["국내 재무·공시", "DART" if self.src.dart else "연결 안 함 (DART_API_KEY 필요)"],
+                ["미국 재무", "SEC" if self.src.sec else "연결 안 함 (SEC_CONTACT 필요)"],
+                *([["재무를 받지 못한 기업", f"{bad[0]}곳: {bad[1]}"]] if bad else []),
+                *([["토스 계좌 조회", self.broker.error]] if self.broker.error else [])]
+
     def state(self):
         with self.lock:
             conf, cards = self.settings()
@@ -1053,17 +1106,18 @@ class Engine:
                 "unimported": 0 if self.s.get("import_on", False) else sum(q > 0 for q in diff.values()),
                 "themes": self.themes(cs), "exposure": self.exposure(cs),
                 "upcoming": sorted(({"symbol": c["symbol"], "name": c["name"], "day": c["next_earnings"], "held": c["symbol"] in mine}
-                                    for c in cs.values() if today <= c["next_earnings"] <= later),
+                                    for c in cs.values() if today <= (c["next_earnings"] or "") <= later),
                                    key=lambda x: (not x["held"], x["day"])),
                 "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
-                "connections": [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"],
+                "live": self.src.live, "src_error": getattr(self.src, "error", None), "loading": None if self.src.ready() else self.src.progress(),
+                "connections": [*self._sources(),
                                 ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
                                 ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
                 "dart": {"on": bool(self.dart), "items": self.real_companies(cards)},
                 "ai": {"on": bool(self.ai), "models": self.ai.models if self.ai else [], "calls": self.ai_calls()[1],
                        "error": self.s.get("ai_error") if self.ai else None,
-                       "read": [sum(n["by"] != self.rules.name for c in cs.values() for n in c["news"]),
-                                sum(len(c["news"]) for c in cs.values())]},
+                       "read": [sum(n["by"] != self.rules.name for c in cs.values() for n in c["news"] or []),
+                                sum(len(c["news"] or []) for c in cs.values())]},
                 "test": {"fill": self.broker.scenario(), "outage": self.s.get("v_outage", False)},
                 "stocks": [{"symbol": x["symbol"], "name": x["name"], "currency": x["currency"], "market": x["market"],
                             "price": str(x["price"])} for x in cs.values()],

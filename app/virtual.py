@@ -52,7 +52,7 @@ def _walk(seed, drift, vol, n):
 
 class VirtualSource:
     name = "가상 데이터"
-    always_open = True  # 새 계좌를 만들면 장 시간을 기다리지 않고 바로 첫 점검을 한다. 실제 시세에서는 False
+    live = False
 
     def __init__(self, store):
         self.s = store
@@ -66,6 +66,12 @@ class VirtualSource:
 
     def day(self):
         return self.day_at(self.index())
+
+    def ready(self):
+        return True
+
+    def open_markets(self):
+        return "KR", "US"
 
     def advance(self):
         self.s.set("sample_day", self.index() + 1)
@@ -161,7 +167,7 @@ CREATE TABLE IF NOT EXISTS vb_orders(id INTEGER PRIMARY KEY, client_id TEXT UNIQ
   side TEXT, qty TEXT, amount TEXT, filled TEXT DEFAULT '0', gross TEXT DEFAULT '0', status TEXT, tries INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS vb_hold(symbol TEXT PRIMARY KEY, qty TEXT, cost TEXT);""")
         if not store.get("vb_seeded", False):
-            held = {s: [q, q * p] for s, q, p in self.DIRECT}
+            held = {} if source.live else {s: [q, q * p] for s, q, p in self.DIRECT}
             for (_, sym), p in store.positions().items():  # 이전 버전 기록 이어받기
                 h = held.setdefault(sym, [D(0), D(0)])
                 h[0] += p["qty"]

@@ -61,6 +61,8 @@ def score(key, company, conf):
     for i, (field, label, op, _, weight, unit) in enumerate(CARDS[key]["rules"]):
         limit, v = conf["limits"][rule_id(i)], m.get(field)
         ok = None if v is None else (v >= limit if op == ">=" else v <= limit)
+        if field == "per" and ok and v <= 0:
+            ok = False  # 적자라서 음수인 PER을 싼 것으로 보지 않는다
         total += weight
         if ok is not None:
             known += weight

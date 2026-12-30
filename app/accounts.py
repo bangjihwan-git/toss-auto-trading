@@ -116,17 +116,19 @@ class Account(Engine):
             state = "held" if sym in held else "low" if not ok else "wait" if why else "ready"
             out.append({"symbol": sym, "name": c["name"], "score": score, "state": state, "why": why, "checks": checks})
         order = {"held": 0, "ready": 1, "wait": 2, "low": 3}
-        return sorted(out, key=lambda x: (order[x["state"]], -(x["score"] or 0)))
+        out.sort(key=lambda x: (order[x["state"]], -(x["score"] or 0)))
+        low = [x for x in out if x["state"] == "low"]
+        return [x for x in out if x["state"] != "low"] + low[:10], max(0, len(low) - 10)  # 기준 미달은 점수 높은 10곳만 보여준다
 
     def view(self, cs):
         self._apply_actions(cs)
         self._seen = cs
-        i = self.info
+        i, (watch, more) = self.info, self.watch(cs)
         gone = max(0, (date.fromisoformat(self.src.day()) - date.fromisoformat(i["from"])).days)
         due = next(((days - gone, label) for days, label in report.PERIODS if gone < days), None)
         return {**self.money(cs), **{k: i[k] for k in ("id", "name", "style", "market", "from")},
                 "style_name": "목표 도전" if i["style"] == GOAL else S.CARDS[i["style"]]["name"],
-                "method": self.method(), "watch": self.watch(cs), "nth": gone + 1, "sessions": len(self.s.rows("SELECT 1 FROM equity WHERE day>?", i["from"])),
+                "method": self.method(), "watch": watch, "watch_more": more, "nth": gone + 1, "sessions": len(self.s.rows("SELECT 1 FROM equity WHERE day>?", i["from"])),
                 "next_report": {"left": due[0], "label": due[1]} if due else None}
 
 
@@ -191,12 +193,13 @@ class Accounts:
             return a
 
     def begin(self, b):
-        """계좌를 만들고, 가격이 늘 열려 있는 자료라면 그 계좌만 바로 첫 점검을 한다."""
+        """계좌를 만들고, 지금 살 수 있는 시장이 있으면 그 계좌만 바로 첫 점검을 한다."""
         with self.main.lock:
             a = self.create(b)
-            if getattr(self.main.src, "always_open", False):
+            markets = self.main.src.open_markets()
+            if markets:
                 try:
-                    a.cycle(self.main.companies(), ("KR", "US"))
+                    a.cycle(self.main.companies(), markets)
                 except SourceError:
                     pass  # 시세가 돌아오면 다음 점검에서 시작한다
             return a
@@ -212,6 +215,8 @@ class Accounts:
         a = self.get(key)
         if a is not self.main and a.info["style"] == GOAL:
             raise UserError("목표 도전 계좌에는 돈을 더 넣을 수 없습니다")
+        if a is self.main and a.src.live:
+            raise UserError("모의 계좌를 먼저 만드세요")
         a.deposit(amount)
 
     def remove(self, key):

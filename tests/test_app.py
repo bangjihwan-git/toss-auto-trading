@@ -29,11 +29,14 @@ from app.engine import Engine, UserError
 from app.evaluate import evaluate
 from app import scheduler
 from app.dart import Dart, DartError, measure, read_accounts
+from app.live import LiveSource, TossHoldings, split_ratio, value
 from app.openrouter import AIError, OpenRouter, parse
+from app.sec import Sec, SecError, read_facts
 from app.server import make
 from app.store import Store
 from app.toss import TossError, TossReader
-from app.virtual import VirtualSource
+from app.virtual import SourceError, VirtualSource
+from tests.fake import KR, US, FakeFacts, FakeFinance, FakeToss
 
 
 def new(deposit=100000):
@@ -1433,3 +1436,282 @@ class Toss(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Live(unittest.TestCase):
+    """실제 자료 연결. 외부로 나가지 않고 명세 모양의 가짜 서버로만 시험한다."""
+    OPEN_KR = datetime(2027, 3, 3, 1, 0, tzinfo=timezone.utc)   # 수요일 10:00 KST
+    OPEN_US = datetime(2027, 3, 3, 15, 30, tzinfo=timezone.utc)  # 같은 날 10:30 뉴욕
+
+    def setUp(self):
+        self.t = FakeToss(self.OPEN_KR)
+        self.addCleanup(self.t.close)
+        self.start()
+
+    def start(self, dart=True, sec=True, store=None, cache=":memory:"):
+        clock = lambda: self.t.now
+        reader = TossReader("id", "SECRET", self.t.url)
+        self.src = LiveSource(reader, FakeFinance() if dart else None, FakeFacts() if sec else None, cache, clock)
+        self.e = Engine(store or Store(":memory:"), self.src, broker=TossHoldings(reader, self.src.c, clock))
+        self.src.wanted, self.book = self.e.wanted, Accounts(self.e)
+
+    def fill(self):
+        for _ in range(120):
+            self.src.refresh()
+            if self.src.ready():
+                return
+        self.fail(f"자료가 준비되지 않았습니다: {self.src.progress()} {self.src.errors}")
+
+    def account(self, style="buffett", market="ALL", amount=1000000):
+        return self.book.begin({"style": style, "market": market, "amount": amount, "goal": 10**8, "days": 365})
+
+    def go(self, at):
+        self.t.now = at
+        self.src.refresh()
+        while any((self.src.c.get("candle-" + s) or {}).get("for") != self.src._local(self.src.c.get("info")[s]["market"]) for s in self.src.symbols()):
+            self.src.refresh()
+
+    def test_collects_and_values_companies(self):
+        with self.assertRaises(SourceError):
+            self.src.companies()
+        self.assertTrue(self.e.state()["loading"])
+        self.fill()
+        cs = self.src.companies()
+        self.assertEqual({c["market"] for c in cs.values()}, {"KR", "US"})
+        self.assertEqual(len(cs), 60)
+        for bad in KR[1:4]:  # ETF, 우선주, 거래정지는 후보에 넣지 않는다
+            self.assertNotIn(bad, cs)
+        c, u = cs[KR[0]], cs[US[0]]
+        self.assertEqual((c["per"], c["psr"], c["sector"], c["news"] if "news" in c else None), (10.0, 1.0, "기술", None))
+        self.assertAlmostEqual(c["high52"], 10500)
+        self.assertEqual(c["volume_ratio"], 1.0)
+        self.assertAlmostEqual(u["per"], 10.0)
+        self.assertIsNone(u["articles"])  # 미국 뉴스는 연결 전이라 0건이 아니라 모름이다
+        self.assertIsNone(self.e.state()["loading"])
+        self.assertTrue(all(m == "GET" or p == "/oauth2/token" for m, p, _ in self.t.log))
+
+    def test_trades_only_in_open_market(self):
+        self.fill()
+        a = self.account()
+        self.assertTrue(a.s.positions())
+        self.assertTrue(all(s in KR for _, s in a.s.positions()))  # 국내 장중에는 국내만 산다
+        self.go(self.OPEN_US)
+        self.assertEqual(self.src.day(), "2027-03-03")  # 그날 밤 미국 장도 같은 거래일
+        self.e.run_cycle(("US",))
+        self.assertTrue(any(s in US for _, s in a.s.positions()))
+        n = len(a.s.rows("SELECT * FROM trades"))
+        self.go(datetime(2027, 3, 3, 9, 0, tzinfo=timezone.utc))  # 둘 다 닫힌 시간
+        b = self.account("lynch")
+        self.e.run_cycle()
+        self.assertEqual((b.s.positions(), len(a.s.rows("SELECT * FROM trades"))), ({}, n))
+
+    def test_half_day_and_holiday(self):
+        self.t.holidays.add(date(2027, 3, 3))
+        self.fill()
+        self.assertFalse(self.src.is_open("KR"))
+        self.assertTrue(self.src.closed("KR", date(2027, 3, 3)))
+        self.assertFalse(self.src.closed("KR", date(2027, 3, 4)))
+        self.assertEqual(self.account().s.positions(), {})
+
+    def test_stale_price_stops_trading(self):
+        self.fill()
+        self.t.fail.add("/api/v1/prices")
+        self.t.now += timedelta(minutes=11)
+        self.src.refresh()
+        self.assertEqual(self.e.run_cycle(), "error")
+        self.assertTrue(self.e.state()["offline"])
+        self.assertNotIn("SECRET", json.dumps(self.e.state(), ensure_ascii=False, default=str))
+        self.t.fail.clear()
+        self.t.now += timedelta(minutes=2)
+        self.src.refresh()
+        self.assertEqual(self.e.run_cycle(), "ok")
+
+    def test_quiet_stock_is_not_traded(self):
+        self.t.quiet.update(KR)
+        self.fill()
+        self.assertEqual(self.account(market="KR").s.positions(), {})
+
+    def test_split_keeps_value(self):
+        self.fill()
+        a = self.account("buffett", "KR")
+        (_, sym), p = next(iter(a.s.positions().items()))
+        before = a.equity(self.e.companies())
+        self.t.split[sym] = 5
+        self.t.now += timedelta(minutes=5)
+        self.src.refresh()  # 분할된 가격이 일봉보다 먼저 온 때: 손실로 보지 않고 그 종목을 잠시 뺀다
+        self.assertNotIn(sym, self.src.companies())
+        self.e.run_cycle()
+        self.assertFalse(a.s.get("halted", False))
+        self.go(self.OPEN_KR + timedelta(days=1))
+        self.e.run_cycle()
+        self.assertEqual(a.s.positions()[p["strategy"], sym]["qty"], p["qty"] * 5)
+        self.assertAlmostEqual(float(a.equity(self.src.companies())), float(before), delta=float(before) * .01)
+        self.go(self.OPEN_KR + timedelta(days=2))
+        self.assertEqual(len(self.src.actions()), 1)
+
+    def test_split_ratio(self):
+        self.assertIsNone(split_ratio(D(100), D(98)))
+        self.assertEqual(split_ratio(D(100), D(20)), 5)
+        self.assertEqual(split_ratio(D(10), D(100)), D(1) / 10)
+        self.assertEqual(split_ratio(D(100), D(70)), 0)
+
+    def test_missing_finance_is_not_guessed(self):
+        self.start(dart=False, sec=False)
+        self.fill()
+        for style in S.CARDS:
+            self.assertEqual(self.account(style).s.positions(), {}, style)
+        self.assertEqual(value({}, None, 1e12)["per"], None)
+        self.assertEqual(value({}, {"net": -5, "revenue": 10}, 100)["per"], -20)
+        self.assertFalse(S.score("buffett", {"per": -20}, S.defaults()["buffett"])["checks"][4]["ok"])
+
+    def test_share_mismatch_drops_valuation(self):
+        self.fill()
+        s = US[0]
+        got = self.src.c.get("report-" + s)
+        got["base"]["shares"] *= 10
+        self.src.c.put("report-" + s, got, self.src._t())
+        self.assertIsNone(self.src.companies()[s]["per"])
+
+    def test_toss_holdings_are_read_only(self):
+        self.t.holdings = [{"symbol": "ETF1", "name": "x", "currency": "USD", "quantity": "2.5", "averagePurchasePrice": "20", "lastPrice": "30"},
+                           {"symbol": KR[4], "name": "x", "currency": "KRW", "quantity": "3", "averagePurchasePrice": "9000", "lastPrice": "1"}]
+        self.fill()
+        self.e.feed()
+        self.assertEqual(self.e.state()["unimported"], 2)
+        self.e.import_holdings()
+        self.src.refresh()
+        m = {x["symbol"]: x for x in self.e.state()["manual"]}
+        self.assertEqual((m["ETF1"]["qty"], m["ETF1"]["avg"], m["ETF1"]["pnl_pct"]), ("2.5", "20.00", "50.00"))
+        self.assertEqual(m["ETF1"]["evaluation"]["opinion"], "판단 보류")
+        self.t.holdings[1]["quantity"], self.t.holdings[1]["averagePurchasePrice"] = "5", "9500"
+        self.e.broker.tried = 0
+        self.e.feed()
+        self.assertEqual({x["symbol"]: (x["qty"], x["avg"]) for x in self.e.state()["manual"]}[KR[4]], ("5", "9500.00"))
+        self.t.fail.add("/api/v1/holdings")  # 조회에 실패했다고 판 것으로 보지 않는다
+        self.e.broker.tried = 0
+        self.e.feed()
+        self.e.run_cycle()
+        self.assertEqual(len(self.e.state()["manual"]), 2)
+        self.assertNotIn("000-SECRET-1", json.dumps(self.e.state(), ensure_ascii=False, default=str))
+        for f in (self.e.broker.place, self.e.broker.cancel):
+            with self.assertRaises(RuntimeError):
+                f("x")
+        self.assertFalse([x for x in self.t.log if "order" in x[1]])
+        with self.assertRaises(UserError):
+            self.book.deposit(None, "100000")
+
+    def test_add_holding_by_code(self):
+        self.fill()
+        self.e.save_holding("etf1", "1", "20")
+        self.src.refresh()
+        self.assertEqual(self.e.state()["manual"][0]["name"], "US Company ETF1")
+        for bad in ("NOPE", "", "A B", "../x"):
+            with self.assertRaises(UserError):
+                self.e.save_holding(bad, "1", "20")
+
+    def test_restart_uses_saved_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "c.db"
+            self.start(cache=path)
+            self.fill()
+            self.src.c.db.close()
+            self.t.log.clear()
+            self.start(cache=path)
+            self.src.refresh()
+            self.assertTrue(self.src.ready())
+            self.assertLess(len(self.t.log), 6)
+            self.src.c.db.close()
+
+    def test_bad_answers_do_not_break(self):
+        self.t.fail.update(["/api/v1/sectors", "/api/v1/rankings"])
+        for _ in range(3):
+            self.src.refresh()
+        self.assertFalse(self.src.ready())
+        self.assertIn("토스", self.src.error)
+        with mock.patch.object(self.t, "answer", lambda *a: "이상한 답"):
+            self.t.fail.clear()
+            self.t.now += timedelta(minutes=2)
+            self.src.refresh()
+        self.t.now += timedelta(minutes=2)
+        self.fill()
+        self.assertIsNone(self.src.error)
+
+    def test_schedule_waits_until_ready(self):
+        self.e.s.set("autorun", "schedule")
+        sch = scheduler.Scheduler(self.e)
+        sch.tick(self.t.now, 100)
+        self.assertIsNone(self.e.s.get("last_error"))
+        self.fill()
+        a = self.book.create({"style": "buffett", "market": "KR", "amount": 1000000})
+        sch.tick(self.t.now, 200)
+        self.assertTrue(a.s.positions())
+        self.assertEqual(self.e.s.get("last_runs"), {"KR": "2027-03-03"})
+
+    def test_practice_is_blocked(self):
+        srv = make(self.e, 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for name, body in (("next-day", {}), ("test", {"kind": "shock"}), ("autorun", {"mode": "demo"})):
+                req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/{name}", json.dumps(body).encode(), {"X-App": "1"})
+                with self.assertRaises(urllib.error.HTTPError) as x:
+                    urllib.request.urlopen(req)
+                self.assertEqual(x.exception.code, 400)
+                x.exception.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_keys_from_env(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, clear=True):
+            f = Path(d) / ".env"
+            f.write_text("TOSS_CLIENT_ID=\nTOSS_CLIENT_SECRET=\nSEC_CONTACT=\n", encoding="utf-8")
+            self.assertEqual((TossReader.from_env(f), Sec.from_env(f)), (None, None))
+            f.write_text("TOSS_CLIENT_ID=a\nSEC_CONTACT=x\n", encoding="utf-8")
+            for c in (TossReader, Sec):
+                with self.assertRaises(ValueError):
+                    c.from_env(f)
+
+    def test_sec_facts(self):
+        def rows(vals, days=364):
+            return {"units": {"USD": [{"start": str(date(y, 12, 31) - timedelta(days=days)), "end": f"{y}-12-31", "val": v, "filed": f"{y + 1}-02-01"}
+                                      for y, v in vals.items()]}}
+
+        def point(vals):
+            return {"units": {"USD": [{"end": f"{y}-12-31", "val": v, "filed": f"{y + 1}-02-01"} for y, v in vals.items()]}}
+        ys = range(2021, 2026)
+        facts = {"Assets": point({y: 300 for y in ys}), "StockholdersEquity": point({y: 100 for y in ys}),
+                 "NetIncomeLoss": rows({y: 20 for y in ys}), "OperatingIncomeLoss": rows({2025: 30}),
+                 "Revenues": rows({2024: 100}), "RevenueFromContractWithCustomerExcludingAssessedTax": rows({2025: 130, 2024: 90}),
+                 "EarningsPerShareDiluted": {"units": {"USD/shares": rows({2025: 3, 2024: 2})["units"]["USD"] + rows({2025: 9, 2024: 6}, 90)["units"]["USD"]}}}
+        got = read_facts({"facts": {"us-gaap": facts}})
+        self.assertEqual(got["metrics"], {"rev_growth": 30.0, "eps_growth": 50.0, "q_eps_growth": 50.0, "roe_avg": 20.0, "roe_min": 20.0, "debt_ratio": 200.0})
+        self.assertEqual((got["base"]["debt"], got["base"]["capital"]), (200, None))
+        with self.assertRaises(SecError):
+            read_facts({"facts": {"ifrs-full": {}}})
+
+    def test_program_starts_with_real_source(self):
+        """실행 파일 전체 과정. 토스 주소만 가짜 서버로 바꾼다."""
+        code = ("import sys, runpy; from unittest import mock; from app import toss;"
+                f"r = toss.TossReader('id', 'SECRET', {self.t.url!r});"
+                "mock.patch.object(toss.TossReader, 'from_env', lambda p: r).start(); runpy.run_module('app', run_name='__main__')")
+        env = {**os.environ, "DART_API_KEY": "", "OPENROUTER_API_KEY": "", "SEC_CONTACT": "", "PYTHONUTF8": "1"}
+        self.t.now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            db = str(Path(d) / "x.db")
+            p = subprocess.Popen([sys.executable, "-u", "-c", code, "--port", "0", "--db", db], env=env, text=True, encoding="utf-8",
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                url = next(line for line in p.stdout if line.startswith("http")).split()[0]
+                for _ in range(60):
+                    s = json.load(urllib.request.urlopen(url + "/api/state"))
+                    if not s["loading"]:
+                        break
+                    time.sleep(.25)
+                self.assertEqual((s["live"], s["loading"], s["source"]), (True, None, "실제 시세"))
+                self.assertEqual(len(s["stocks"]), 60)
+            finally:
+                p.terminate()
+                p.communicate()
+            again = subprocess.run([sys.executable, "-m", "app", "--demo", "--port", "0", "--db", db], env=env, capture_output=True, text=True,
+                                   encoding="utf-8", timeout=20)
+            self.assertIn("다른 방식", again.stderr)  # 지어낸 자료와 실제 자료의 기록을 섞지 않는다

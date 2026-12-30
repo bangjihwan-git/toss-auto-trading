@@ -31,6 +31,13 @@ ACCOUNTS = {
 }
 
 
+# 실제 시세와 함께 쓸 때만 필요한 항목. 투하자본과 기업가치를 계산한다
+EXTRA = {"current_assets": (("BS",), "ifrs-full_CurrentAssets", ("유동자산",)),
+         "current_debt": (("BS",), "ifrs-full_CurrentLiabilities", ("유동부채",)),
+         "plant": (("BS",), "ifrs-full_PropertyPlantAndEquipment", ("유형자산",)),
+         "cash": (("BS",), "ifrs-full_CashAndCashEquivalents", ("현금및현금성자산",))}
+
+
 class DartError(Exception):
     """화면에 보여줄 수 있는 오류. 인증키나 요청 주소를 담지 않는다."""
 
@@ -42,15 +49,15 @@ def amount(v):
         return None
 
 
-def read_accounts(rows):
+def read_accounts(rows, table=ACCOUNTS, keys=("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount")):
     """사업보고서 한 건에서 {항목: [당기, 전기, 전전기]}를 뽑는다. 없는 값은 None."""
     out = {}
-    for field, (divs, account, names) in ACCOUNTS.items():
+    for field, (divs, account, names) in table.items():
         mine = [r for r in rows if r.get("sj_div") in divs]
         hits = [r for r in mine if str(r.get("account_id", "")).replace("ifrs_", "ifrs-full_") == account]
         hits = hits or [r for r in mine if str(r.get("account_nm", "")).replace(" ", "") in names]
         r = hits[0] if hits else {}
-        out[field] = [amount(r.get(k)) for k in ("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount")]
+        out[field] = [amount(r.get(k)) for k in keys]
     return out
 
 
@@ -141,10 +148,19 @@ class Dart:
             raise DartError("DART 회사 목록이 비어 있습니다")
         return out
 
-    def _annual(self, corp, year, basis):
-        return self._list("fnlttSinglAcntAll.json", corp_code=corp, bsns_year=year, reprt_code="11011", fs_div=basis)
+    def _annual(self, corp, year, basis, code="11011"):
+        return self._list("fnlttSinglAcntAll.json", corp_code=corp, bsns_year=year, reprt_code=code, fs_div=basis)
 
-    def report(self, corp, today=None):
+    def _quarter(self, corp, today, basis):
+        """가장 최근 분기보고서의 3개월 순이익이 1년 전 같은 분기보다 얼마나 늘었는지."""
+        y, md = today.year, (today.month, today.day)
+        for year, code, since in ((y, "11014", (11, 1)), (y, "11012", (8, 1)), (y, "11013", (5, 1)), (y - 1, "11014", (0, 0))):
+            rows = self._annual(corp, year, basis, code) if md >= since else []
+            if rows:
+                return growth(*read_accounts(rows, {"net": ACCOUNTS["net"]}, ("thstrm_amount", "frmtrm_q_amount"))["net"])
+        return None
+
+    def report(self, corp, today=None, full=False):
         """최근 사업보고서 기준 재무와 90일 공시. 연결재무제표가 없으면 개별재무제표를 쓴다."""
         today = today or date.today()
         rows = []
@@ -162,9 +178,16 @@ class Dart:
                 years += [{"year": first - i, **{k: v[i] for k, v in got.items()}} for i in range(3)]
         found = self._list("list.json", corp_code=corp, bgn_de=f"{today - timedelta(days=90):%Y%m%d}",
                            end_de=f"{today:%Y%m%d}", last_reprt_at="Y", page_count=100)
-        return {"basis": {"CFS": "연결", "OFS": "개별"}[basis] if rows else None,
+        more = {}
+        if full and rows and (rows[0].get("currency") or "KRW") == "KRW":
+            x = {k: v[0] for k, v in read_accounts(rows, EXTRA).items()}
+            parts = [x["current_assets"], x["current_debt"], x["plant"]]
+            more = {"base": {**{k: years[0][k] for k in ("revenue", "operating", "net", "debt")}, "cash": x["cash"],
+                             "capital": parts[0] - parts[1] + parts[2] if None not in parts else None}}
+        quarter = {"q_eps_growth": self._quarter(corp, today, basis)} if full and rows else {}
+        return {**more, "basis": {"CFS": "연결", "OFS": "개별"}[basis] if rows else None,
                 "currency": rows[0].get("currency") or "KRW" if rows else None,
-                "years": years[:5], "metrics": measure(years) if rows else {},
+                "years": years[:5], "metrics": {**measure(years), **quarter} if rows else {},
                 "disclosures": [{"title": " ".join(str(x.get("report_nm", "")).split())[:200],
                                  "date": str(x.get("rcept_dt", ""))[:8],
                                  "url": VIEW + str(x["rcept_no"]) if str(x.get("rcept_no", "")).isdigit() else None}

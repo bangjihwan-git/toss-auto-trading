@@ -78,8 +78,19 @@ class Scheduler(threading.Thread):
                 self.e.ai_wait, name = time.monotonic() + 600, type(x).__name__
                 self.note(lambda: self.e._ai_result(f"내부 오류 ({name})"))
 
+    def read_market(self):
+        while not self.quit.wait(2):
+            try:
+                self.e.feed()
+            except Exception as x:
+                name = type(x).__name__
+                self.note(lambda: self.e.s.event("warn", f"실제 자료를 처리하지 못했습니다 ({name})"))
+                self.quit.wait(60)
+
     def run(self):
         self.e.tick_at = time.monotonic()
+        if self.e.src.live:
+            threading.Thread(target=self.read_market, daemon=True).start()
         threading.Thread(target=self.read_news, daemon=True).start()
         while not self.quit.wait(2):
             try:
@@ -104,6 +115,8 @@ class Scheduler(threading.Thread):
                     e.src.advance()
                     e.run_cycle()
                 return
+            if not e.src.ready():
+                return  # 처음 켠 뒤 자료를 모으는 중이다. 준비되면 바로 점검한다
             last = e.s.get("last_runs", {})
             for m, d in due(now, last, e.src.closed):
                 if m == "KR" or last.get("KR") != d.isoformat():

@@ -30,6 +30,8 @@ def make(engine, port, allow_host=None, auth=None):
     allow_host = (allow_host or "").lower().removeprefix("https://").rstrip("/")
 
     def practice():
+        if engine.src.live:
+            raise UserError("실제 시세를 쓰는 동안에는 체험 기능을 쓸 수 없습니다")
         if engine.s.get("autorun", "off") == "schedule":
             raise UserError("장 시간 자동 실행 중에는 기록이 섞이지 않도록 체험 기능을 막습니다. 설정에서 자동 실행을 끈 뒤 쓰세요")
 
