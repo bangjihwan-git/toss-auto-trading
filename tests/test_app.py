@@ -23,6 +23,7 @@ from unittest import mock
 from app import report
 from app import strategies as S
 from app.auth import Auth, set_password
+from app.challenge import Challenge, strength, weekdays
 from app.engine import Engine, UserError
 from app.evaluate import evaluate
 from app import scheduler
@@ -490,6 +491,169 @@ class Recovery(unittest.TestCase):
                 first.stdout.close()
             out = subprocess.run([*args, "--allow-host", "x.ts.net"], cwd=root, env=env, capture_output=True, timeout=30)
             self.assertIn("--set-password", out.stderr.decode("utf-8"))  # 비밀번호 없이는 밖에 열지 않는다
+
+
+class GoalChallenge(unittest.TestCase):
+    def begin(self, amount=100000, goal=100000000, days=365, main=0):
+        e = new(main)
+        c = Challenge(e)
+        c.start(amount, goal, days)
+        return e, c
+
+    def test_money_is_kept_apart(self):
+        e, c = self.begin(main=100000)
+        plain = new()
+        for x in (e, plain):
+            for _ in range(20):
+                x.src.advance()
+                x.run_cycle()
+        self.assertTrue(c.s.rows("SELECT * FROM trades"))
+        self.assertEqual((e.s.cash(), e.s.positions().keys()), (plain.s.cash(), plain.s.positions().keys()))
+        self.assertEqual((e.s.principal(), c.s.principal()), (100000, 100000))
+
+    def test_year_never_spends_more_than_it_has(self):
+        for shock in (0, 3):
+            e, c = self.begin()
+            for i in range(280):
+                e.src.advance()
+                if shock and i % 5 == 0:
+                    e.src.shock(shock)
+                e.run_cycle()
+                self.assertGreaterEqual(c.s.cash(), 0)
+                self.assertLessEqual(len(c.s.positions()), 3)
+                if c.status() == "ended":
+                    break
+            self.assertEqual(c.s.principal(), 100000)  # 돈을 더 넣지 않는다
+            self.assertEqual((c.status(), c.s.positions(), c.open_orders()), ("ended", {}, []))
+            self.assertFalse(e.s.rows("SELECT * FROM events WHERE msg LIKE '%도전 점검 중 오류%'"))
+            self.assertIn("끝났습니다", e.state()["notices"][0]["body"])
+
+    def test_concentrates_when_behind(self):
+        e, c = self.begin()
+        e.run_cycle()
+        self.assertGreater(len(c.s.positions()), 1)
+        for equity, slots in ((95000, 3), (80000, 2), (50000, 2)):
+            self.assertEqual(c.pace(D(equity))[2], slots)
+        e.src.shock(8)  # 손절선 안에서 뒤처지게 한다
+        for _ in range(25):
+            e.src.advance()
+            e.run_cycle()
+        self.assertEqual(c.pace(c.equity(c.companies()))[2], 2)
+        self.assertLessEqual(len(c.s.positions()), 2)
+
+    def test_protects_money_when_losing(self):
+        e, c = self.begin()
+        for high, level in ((100000, 0), (118000, 1), (143000, 2)):
+            c.s.set("high", str(high))
+            self.assertEqual(c.guard(D(100000))[1], level)
+        # 15% 줄면 절반까지만 산다
+        c.s.set("high", "120000")
+        e.run_cycle()
+        invested = 100000 - c.s.cash()
+        self.assertTrue(0 < invested <= 51000, invested)
+        # 30% 줄면 새로 사지 않고 묻는다. 다시 올라도 답하기 전에는 사지 않는다
+        e, c = self.begin()
+        c.s.set("high", "150000")
+        for _ in range(5):
+            e.run_cycle()
+            e.src.advance()
+            c.s.set("high", "100000")
+        self.assertEqual(c.s.rows("SELECT * FROM trades"), [])
+        self.assertEqual(e.state()["challenge"]["guard"], 2)
+        self.assertEqual(sum("멈췄습니다" in n["title"] for n in e.state()["notices"]), 1)
+        c.resume()
+        e.run_cycle()
+        self.assertTrue(c.s.positions())
+        with self.assertRaises(UserError):
+            c.resume()
+
+    def test_short_holding(self):
+        self.assertEqual((weekdays("2026-01-02", "2026-01-09"), weekdays("2026-01-02", "2026-01-02")), (5, 0))
+
+        def after(days, change, cost="0"):
+            e, c = self.begin()
+            e.run_cycle(("KR",))
+            (_, sym), pos = next(iter(c.s.positions().items()))
+            for _ in range(days):
+                e.src.advance()
+            cs = e.companies()
+            cs[sym]["price"] = pos["cost_native"] / pos["qty"] * (1 + D(change) / 100)
+            c.s.run("UPDATE trades SET cost_krw=?", cost)
+            c._trade(cs, ("KR",), 3, 0)
+            return [json.loads(t["reason"])["exit"] for t in c.s.rows("SELECT reason FROM trades WHERE side='SELL' AND symbol=?", sym)]
+
+        self.assertEqual(after(4, 1), [])
+        self.assertEqual(after(5, 1), ["time"])
+        self.assertEqual(after(5, 4), [])               # 오르는 종목은 계속 가져간다
+        self.assertEqual(after(5, 1, cost="10000"), [])  # 비용을 많이 썼으면 덜 판다
+
+    def test_paused_account_still_sells(self):
+        e, c = self.begin()
+        e.run_cycle()
+        self.assertTrue(c.s.positions())
+        c.s.set("paused", True)
+        e.src.shock(20)
+        e.src.advance()
+        e.run_cycle()
+        self.assertEqual(c.s.positions(), {})
+
+    def test_trailing_stop_and_split(self):
+        e, c = self.begin()
+        e.run_cycle()
+        sym = next(iter(c.s.positions()))[1]
+        e.src.add_action("split", sym, 5)
+        e.src.advance()
+        e.run_cycle()
+        self.assertFalse([t for t in c.s.rows("SELECT * FROM trades WHERE side='SELL'") if json.loads(t["reason"])["exit"] == "stop"])
+        e.src.shock(15)
+        e.src.advance()
+        e.run_cycle()
+        stops = [t for t in c.s.rows("SELECT * FROM trades WHERE side='SELL'") if json.loads(t["reason"])["exit"] == "stop"]
+        self.assertTrue(stops)
+
+    def test_ends_by_goal_or_user_and_can_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = new(0)
+            c = Challenge(e, str(Path(d) / "c.db"))
+            c.start(100000, 100001, 365)
+            for _ in range(60):
+                e.src.advance()
+                e.run_cycle()
+                if c.status() == "ended":
+                    break
+            self.assertEqual(e.state()["challenge"]["why"], "목표 금액에 도달했습니다")
+            c.start(50000, 1000000, 30)
+            self.assertEqual((c.s.principal(), c.s.rows("SELECT * FROM trades")), (50000, []))
+            self.assertEqual(len(list(Path(d).glob("c-*.db"))), 1)  # 지난 기록은 남는다
+            with self.assertRaisesRegex(UserError, "이미"):
+                c.start(50000, 1000000, 30)
+            e.run_cycle(("US",))
+            c.quit()
+            e.src.advance()
+            e.run_cycle()
+            self.assertEqual((c.status(), c.s.positions()), ("ended", {}))
+            c.s.db.close()
+
+    def test_stop_and_bad_input(self):
+        e, c = self.begin()
+        e.set_stop(True)
+        e.run_cycle()
+        self.assertEqual(c.s.rows("SELECT * FROM trades"), [])
+        e.set_stop(False)
+        e.run_cycle()
+        self.assertTrue(c.s.rows("SELECT * FROM trades"))
+        for args in ((9999, 10**8, 365), (100000, 100000, 365), (100000, 10**8, 5), ("x", 10**8, 365), (100000, 10**8, "365")):
+            with self.assertRaises(UserError):
+                Challenge(new(0)).start(*args)
+        self.assertEqual(Challenge(new(0)).main.state()["challenge"], {"status": "none"})
+        self.assertEqual(strength({"price": D(1), "news": None})[0], None)
+
+    def test_error_does_not_stop_main_account(self):
+        e, c = self.begin(main=100000)
+        c._trade = mock.Mock(side_effect=ValueError("x"))
+        self.assertEqual(e.run_cycle(), "ok")
+        self.assertTrue(e.s.positions())
+        self.assertTrue(e.s.rows("SELECT * FROM notices WHERE title LIKE '목표 도전%'"))
 
 
 class Login(unittest.TestCase):

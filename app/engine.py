@@ -68,6 +68,7 @@ class Engine:
         self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
         self.ai_lock = threading.Lock()
         self.dart, self.dart_lock = dart, threading.Lock()  # 실제 기업 조회. 모의 매매에는 쓰지 않는다
+        self.extra = None  # 따로 도는 목표 도전 계좌
         self.tick_at = None  # 자동 실행이 마지막으로 정상으로 돈 때
         self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
 
@@ -389,6 +390,9 @@ class Engine:
         tax = D(0) if us else D(str(conf["sell_tax_pct_kr"])) / 100
         return fee, spread, tax
 
+    def label(self, strategy):
+        return S.CARDS[strategy]["name"]
+
     def open_orders(self):
         return self.s.rows("SELECT * FROM orders WHERE status IN('NEW','PENDING','PARTIAL_FILLED','UNKNOWN') ORDER BY id")
 
@@ -497,7 +501,7 @@ class Engine:
                 self.s.db.execute("UPDATE orders SET broker_id=?,filled=?,gross=?,status=? WHERE id=?",
                                   (got["id"], str(got["filled"]), str(got["gross"]), got["status"], o["id"]))
             self.s.event("trade", f"[모의] {c['name']} {'매수' if o['side'] == 'BUY' else '매도'} {dq.normalize():f}주 · "
-                                  f"{S.CARDS[o['strategy']]['name']} · {reason['summary']}")
+                                  f"{self.label(o['strategy'])} · {reason['summary']}")
         else:
             self.s.run("UPDATE orders SET broker_id=?,status=? WHERE id=?", got["id"], got["status"], o["id"])
         if got["status"] == "REJECTED":
@@ -648,6 +652,17 @@ class Engine:
 
     def run_cycle(self, markets=("KR", "US")):
         """점검 한 번. 결과는 ok, error, stopped, mismatch 중 하나다."""
+        with self.lock:
+            result = self._cycle(markets)
+            if self.extra and result != "error":
+                try:
+                    self.extra.cycle(self._seen, markets)
+                except Exception as x:  # 도전 계좌의 문제로 기존 점검까지 실패하지 않게 한다
+                    self.s.event("alert", f"목표 도전 점검 중 오류 ({type(x).__name__})")
+                    self.notify(f"challenge-error-{self.src.day()}", "목표 도전을 점검하지 못했습니다", "기존 투자법은 정상으로 점검했습니다.")
+            return result
+
+    def _cycle(self, markets):
         with self.lock:
             try:
                 companies = self.companies()
@@ -876,6 +891,8 @@ class Engine:
                     self._sync_orders(self._seen or self.companies())
                 except SourceError:
                     pass  # 시세가 없어도 정지는 유지된다. 남은 주문은 연결된 뒤 취소한다
+            if self.extra:
+                self.extra.set_stop(on)
             self.s.event("alert" if on else "info", "긴급 정지했습니다" if on else "긴급 정지를 풀었습니다")
 
     def save_holding(self, symbol, qty, avg_price):
@@ -1002,6 +1019,7 @@ class Engine:
                 "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
                 "connections": [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"], ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
                                 ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
+                "challenge": self.extra.view(cs) if self.extra else None,
                 "dart": {"on": bool(self.dart), "items": self.real_companies(cards)},
                 "ai": {"on": bool(self.ai), "models": self.ai.models if self.ai else [], "calls": self.ai_calls()[1],
                        "error": self.s.get("ai_error") if self.ai else None,
