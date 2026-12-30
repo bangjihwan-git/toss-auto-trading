@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>성장주 가상 매매</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f4;--card:#fff;--ink:#17211d;--sub:#5b6963;--line:#dde3e0;--main:#0b6b50;--on:#fff;--up:#c22f2f;--down:#2459c4;--warn:#8a5200;--warnbg:#fff3dc}
+@media(prefers-color-scheme:dark){:root{--bg:#101513;--card:#19201d;--ink:#e8eeeb;--sub:#9daba5;--line:#2c3632;--main:#5cc9a5;--on:#08251b;--up:#ff8b85;--down:#8fb4ff;--warn:#ffc970;--warnbg:#33280f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;padding-bottom:84px;word-break:keep-all;overflow-wrap:anywhere}
+main,header{max-width:680px;margin:auto;padding:14px 16px}header{display:flex;justify-content:space-between;align-items:center;gap:10px}
+h1{font-size:17px;margin:0}h2{font-size:16px;margin:22px 0 8px}h3{font-size:15px;margin:0}p{margin:4px 0}small,.sub{color:var(--sub);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 10px}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}.row>*{min-width:0}.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.big{font-size:30px;font-weight:700;letter-spacing:-.02em}.up{color:var(--up)}.down{color:var(--down)}
+.tag{border:1px solid var(--line);border-radius:6px;padding:1px 7px;font-size:12px;white-space:nowrap}
+.ok{border-left:5px solid var(--main)}.warn{background:var(--warnbg);color:var(--warn);border-color:transparent}
+button{font:inherit;font-weight:600;min-height:42px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:6px 14px;cursor:pointer;white-space:nowrap}
+button.p{background:var(--main);color:var(--on);border-color:var(--main)}button.d{color:var(--up)}button:disabled{opacity:.5}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+input,select{font:inherit;font-size:16px;min-height:42px;width:100%;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--ink);padding:6px 10px}
+input[type=checkbox]{width:22px;min-height:22px}label{display:block;font-size:13px;color:var(--sub);margin-top:8px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+ul{margin:4px 0;padding-left:18px}details{margin-top:8px}summary{cursor:pointer;color:var(--main);font-weight:600;min-height:32px}
+nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
+nav button{border:0;border-radius:0;flex:1;max-width:136px;min-height:58px;padding:0;color:var(--sub);background:none}nav button[aria-current=page]{color:var(--main);box-shadow:inset 0 3px var(--main)}
+#msg{position:fixed;bottom:76px;left:16px;right:16px;max-width:648px;margin:auto;background:var(--ink);color:var(--bg);padding:11px 14px;border-radius:10px}#msg:empty{display:none}
+</style></head><body>
+<header><div><h1>성장주 가상 매매</h1><small id="src"></small></div><button id="stop" class="d"></button></header>
+<main id="main"><p>불러오는 중…</p></main><div id="msg" role="status" aria-live="polite"></div><nav id="nav" aria-label="화면"></nav>
+<script>
+let S,tab='홈',timer;const TABS=['홈','후보','내 종목','투자법','기록'],$=i=>document.getElementById(i);
+// 외부 글자는 모두 텍스트 노드로 넣어 코드로 실행되지 않게 한다
+function h(t,a,...k){const e=document.createElement(t);for(const[n,v]of Object.entries(a||{})){if(n.startsWith('on'))e.addEventListener(n.slice(2),v);else if(n==='class')e.className=v;else if(typeof v==='boolean'||n==='value')e[n]=v;else e.setAttribute(n,v)}
+ for(const c of k.flat(9))if(c!=null&&c!==false)e.append(c);return e}
+const won=v=>Number(v).toLocaleString('ko-KR')+'원',sign=v=>Number(v)>0?'up':Number(v)<0?'down':'',pct=v=>(Number(v)>0?'+':'')+v+'%';
+const cur=(v,c)=>c==='USD'?'$'+Number(v).toLocaleString('en-US',{maximumFractionDigits:2}):won(Math.round(v));
+function say(t){$('msg').textContent=t;clearTimeout(timer);timer=setTimeout(()=>$('msg').textContent='',5000)}
+async function load(){try{const r=await fetch('/api/state');if(!r.ok)throw 0;S=await r.json();draw()}catch{$('main').replaceChildren(h('p',{},'프로그램에 연결하지 못했습니다. 실행 중인지 확인하세요.'))}}
+async function act(name,body,ok){document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ try{const r=await fetch('/api/'+name,{method:'POST',headers:{'X-App':'1','Content-Type':'application/json'},body:JSON.stringify(body||{})}),j=await r.json();
+  if(!r.ok)throw Error(j.error);S=j;draw();say(ok||'처리했습니다');return true}catch(e){document.querySelectorAll('button').forEach(b=>b.disabled=false);say(e.message||'연결하지 못했습니다');return false}}
+const btn=(t,f,c)=>h('button',{class:c||'',onclick:f,type:'button'},t),list=a=>h('ul',{},a.map(x=>h('li',{},x)));
+const check=c=>`${c.ok===null?'자료 없음':c.ok?'충족':'미달'} · ${c.label} ${c.value??'-'}${c.value==null?'':c.unit} (기준 ${c.limit}${c.unit} ${c.op==='>='?'이상':'이하'})`;
+function evalBox(e){return e?[h('p',{},h('b',{},e.opinion),' · '+e.why),
+ h('details',{},h('summary',{},'찬반 근거와 투자법별 의견'),
+ e.thesis&&[h('p',{},h('b',{},'처음 산 이유: '),e.thesis.valid?'아직 유효':'더 이상 유효하지 않음'),e.thesis.broken.length?list(e.thesis.broken):null],
+ h('p',{},h('b',{},'긍정 근거')),list(e.pros),h('p',{},h('b',{},'부정 근거')),list(e.cons),
+ e.missing.length?h('p',{class:'sub'},'없는 자료: '+e.missing.join(', ')):null,
+ h('p',{},h('b',{},'투자법별 의견')),list(e.views.map(v=>`${v.name}: ${v.view} (${v.score}점, 자료 ${v.coverage}%)`)))]:h('p',{},'시세나 재무 자료가 없어 평가할 수 없습니다.')}
+function holding(x,manual){return h('div',{class:'card'},h('div',{class:'row'},h('h3',{},x.name),h('b',{class:'num '+sign(x.pnl_pct)},x.pnl_pct==null?'-':pct(x.pnl_pct))),
+ h('p',{class:'sub'},`${x.symbol} · ${Number(x.qty)}주 · 평균 ${cur(x.avg,x.currency)} · 현재 ${x.price?cur(x.price,x.currency):'-'}`),
+ x.strategy&&h('p',{class:'sub'},`${x.strategy} · ${x.since} 매수 · ${x.reason}`),evalBox(x.evaluation),
+ manual&&h('div',{class:'btns'},btn('목록에서 삭제',()=>act('holding-delete',{symbol:x.symbol},'삭제했습니다'))))}
+function proposal(p){const b=p.body,d=(c,t)=>()=>act('decide',{id:p.id,choice:c},t);
+ if(p.kind!=='review')return h('div',{class:'card'},h('h3',{},`${b.name} ${p.kind==='buy'?'매수':'매도'} 승인 요청`),h('p',{class:'sub'},p.strategy+' · '+b.reason.summary),b.amount&&h('p',{},`${b.qty}주, 약 ${won(b.amount)}`),
+  h('div',{class:'btns'},btn('승인',d('approve','가상 체결했습니다'),'p'),btn('거절',d('reject','거절했습니다'))));
+ return null}
+// 같은 종목을 여러 투자법이 갖고 있어도 결정은 한 번만 한다
+function review(ps){const b=ps[0].body,sum=f=>ps.reduce((s,p)=>s+Number(f(p.body)||0),0),can=ps.filter(p=>p.body.after),
+ all=(list,c,t)=>async()=>{for(const p of list){const last=p===list.at(-1);if(!await act('decide',{id:p.id,choice:c},last?t:'처리하는 중입니다'))return}
+  if(c==='add')for(const p of ps.filter(p=>!p.body.after))if(!await act('decide',{id:p.id,choice:'hold'},t))return};
+ return h('div',{class:'card'},h('div',{class:'row'},h('h3',{},b.name+', 어떻게 할까요?'),h('b',{class:'num down'},'-'+won(sum(b=>b.loss_krw)))),h('p',{class:'sub'},'산 이유: '+ps.map(p=>p.strategy).join(', ')),b.cause&&h('p',{},b.cause),evalBox(b.evaluation),
+  ps.slice(1).filter(p=>p.body.evaluation.thesis?.broken.length).map(p=>h('p',{class:'sub'},`${p.strategy}으로 산 이유가 깨짐: ${p.body.evaluation.thesis.broken.join(', ')}`)),
+  can.length?h('p',{class:'sub'},`추가매수하면 최대 약 ${won(sum(b=>b.after?.spend))}을 더 씁니다. 그 뒤 20% 더 내리면 약 ${won(sum(b=>b.after?.loss_if_down20))}을 더 잃습니다.`):h('p',{class:'sub'},'남은 현금으로는 추가매수할 수 없습니다.'),
+  h('div',{class:'btns'},can.length?btn('추가매수',all(can,'add','추가매수했습니다')):null,btn('유지',all(ps,'hold','그대로 보유합니다')),btn('매도',all(ps,'sell','매도했습니다'),'d')))}
+function chart(){const v=S.history.map(x=>x.equity/x.principal*100-100);if(v.length<2)return null;const lo=Math.min(0,...v),hi=Math.max(0,...v),y=n=>74-(n-lo)/(hi-lo||1)*68,ns='http://www.w3.org/2000/svg',s=document.createElementNS(ns,'svg');
+ s.setAttribute('viewBox','0 0 300 80');s.setAttribute('role','img');s.setAttribute('aria-label',`수익률 추이, 최근 ${v.at(-1).toFixed(2)}%`);s.style.width='100%';
+ for(const[pts,c,w]of[[`0,${y(0)} 300,${y(0)}`,'var(--line)',1],[v.map((n,i)=>`${i/(v.length-1)*300},${y(n)}`).join(' '),'var(--main)',2]]){const l=document.createElementNS(ns,'polyline');l.setAttribute('points',pts);l.setAttribute('fill','none');l.style.stroke=c;l.setAttribute('stroke-width',w);s.append(l)}return s}
+// 같은 기업·종목은 한 장으로 묶는다
+const group=a=>[...a.reduce((m,x)=>m.set(x.symbol,[...(m.get(x.symbol)||[]),x]),new Map).values()];
+const reviews=()=>group(S.proposals.filter(p=>p.kind==='review')),asks=()=>S.proposals.filter(p=>p.kind!=='review');
+function status(){const n=reviews().length+asks().length;
+ if(S.stopped)return['warn','매매가 멈춰 있습니다','긴급 정지를 눌러 모든 매매를 멈췄습니다. 다시 시작하려면 위의 ‘정지 해제’를 누르세요.'];
+ if(S.principal==='0')return['','시작할 준비가 됐습니다','가상으로 넣을 금액을 정하면 프로그램이 기업을 골라 투자합니다.'];
+ if(S.halted)return['warn',`손실이 ${S.settings.loss_limit}%를 넘어 새로 사지 않고 있습니다`,n?`아래 ${n}개 종목을 어떻게 할지 정해 주세요. 답하지 않으면 추가로 사지 않습니다.`:'점검을 마쳤습니다. 준비되면 새 매수를 다시 허용하세요.'];
+ if(n)return['warn',`결정할 일이 ${n}건 있습니다`,'근거를 읽고 승인하거나 거절해 주세요.'];
+ return['ok','정상 운용 중입니다','지금 직접 하실 일은 없습니다.']}
+const views={
+'홈'(){const[c,t1,t2]=status(),i=h('input',{type:'number',inputmode:'numeric',min:1,value:S.principal==='0'?100000:'',id:'dep'}),
+ dep=h('div',{},h('label',{for:'dep'},'넣을 금액(원)'),h('div',{class:'row'},i,btn(S.principal==='0'?'시작하기':'입금',()=>act('deposit',{amount:i.value},'가상으로 입금했습니다. 실제 돈은 움직이지 않습니다'),'p'))),
+ tr=S.events.filter(e=>e.level==='trade').slice(0,3),held=group(S.program);
+ return[h('div',{class:'card '+c},h('h2',{style:'margin:0'},t1),h('p',{},t2),S.principal==='0'&&!S.stopped&&dep,S.halted&&!S.stopped&&h('div',{class:'btns'},btn('새 매수 다시 허용',()=>act('resume',{},'새 매수를 다시 허용했습니다')))),
+ reviews().map(review),asks().map(proposal),
+ S.principal!=='0'&&[h('div',{class:'card'},h('p',{class:'sub'},'내 가상 자산'),h('div',{class:'big num'},won(S.equity)),h('p',{class:'num '+sign(S.return_pct)},`${won(S.equity-S.principal)} (${pct(S.return_pct)})`),h('p',{class:'sub'},`넣은 돈 ${won(S.principal)} · 남은 현금 ${won(S.cash)}`),chart()),
+ h('div',{class:'card'},h('div',{class:'row'},h('h3',{},'보유 종목'),held.length?btn('자세히',()=>go('내 종목')):null),held.length?held.map(g=>{const v=g.reduce((s,x)=>s+Number(x.value||0),0),q=g.reduce((s,x)=>s+(x.pnl_pct==null?0:x.value/(1+x.pnl_pct/100)),0),r=q?((v/q-1)*100).toFixed(2):'0';return h('p',{class:'row'},h('span',{},g[0].name),h('span',{class:'num'},won(Math.round(v))+' ',h('b',{class:sign(r)},pct(r))))}):h('p',{class:'sub'},'아직 산 종목이 없습니다. 아래 ‘하루 진행’을 눌러 보세요.')),
+ tr.length?h('div',{class:'card'},h('div',{class:'row'},h('h3',{},'최근 매매'),btn('전체 기록',()=>go('기록'))),tr.map(e=>h('p',{class:'sub'},e.msg))):null,
+ h('details',{class:'card'},h('summary',{},'돈 더 넣기'),dep),
+ h('details',{class:'card',open:true},h('summary',{},'예시로 시험해 보기'),h('p',{class:'sub'},'지어낸 종목으로 날짜를 넘기며 어떻게 사고파는지 봅니다.'),h('div',{class:'btns'},btn('하루 진행',()=>act('next-day',{},'하루가 지났습니다'),'p'),btn('20% 급락 상황 보기',()=>act('shock',{},'모든 가격을 20% 낮췄습니다'))))]]},
+'후보'(){const g=group(S.candidates);return[h('h2',{},'지금 눈여겨볼 기업'),h('p',{class:'sub'},'여러 투자법이 함께 고른 기업일수록 위에 나옵니다. 수익을 보장하지는 않습니다.'),g.length?g.sort((a,b)=>b.length-a.length).map(a=>h('div',{class:'card'},h('div',{class:'row'},h('h3',{},a[0].name),h('span',{class:'tag'},`투자법 ${a.length}개가 선택`)),h('p',{class:'sub'},(a[0].market==='KR'?'국내':'미국')+' · '+a.map(x=>x.strategy_name).join(', ')),h('details',{},h('summary',{},'왜 골랐나요?'),a.map(x=>[h('p',{},h('b',{},`${x.strategy_name} ${x.score}점`)),list(x.checks.map(check))])))):h('p',{},'기준을 통과한 기업이 없습니다. 이럴 때는 사지 않고 현금으로 둡니다.')]},
+'내 종목'(){const f=(id,l,a)=>[h('label',{for:id},l),h('input',{id,required:true,inputmode:'decimal',autocomplete:'off',...a})];return[h('h2',{},'내가 직접 산 종목'),h('p',{class:'sub'},'평가만 해 드리고, 프로그램이 사고팔지 않습니다.'),S.manual.map(x=>holding(x,true)),
+ h('details',{class:'card',open:!S.manual.length},h('summary',{},'종목 추가하고 평가받기'),h('form',{onsubmit:e=>{e.preventDefault();act('holding',{symbol:$('hs').value,qty:$('hq').value,avg_price:$('ha').value},'평가했습니다')}},h('label',{for:'hs'},'종목'),h('select',{id:'hs',onchange:e=>unit(e.target.value)},S.stocks.map(x=>h('option',{value:x.symbol},`${x.name} (현재 ${cur(x.price,x.currency)})`))),f('hq','몇 주 갖고 있나요?'),h('label',{for:'ha',id:'hal'},''),h('input',{id:'ha',required:true,inputmode:'decimal',autocomplete:'off'}),h('div',{class:'btns'},h('button',{class:'p'},'평가받기')))),
+ h('h2',{},'프로그램이 산 종목'),S.program.length?S.program.map(x=>holding(x)):h('p',{class:'sub'},'아직 없습니다.')]},
+'투자법'(){const c=S.settings,n=(id,l,v)=>h('div',{},h('label',{for:id},l),h('input',{id,type:'number',step:'any',value:v,required:true})),sel=(id,l,v,o)=>h('div',{},h('label',{for:id},l),h('select',{id},o.map(([k,t])=>h('option',{value:k,selected:k===v},t))));
+ const G=[['loss_limit','손실 한도(%)'],['max_symbol_pct','한 종목 최대 비중(%)'],['cash_reserve_pct','남겨 둘 현금(%)'],['buy_score','매수 기준 점수'],['sell_score','매도 기준 점수'],['fee_pct_kr','국내 수수료(%)'],['fee_pct_us','미국 수수료(%)'],['sell_tax_pct_kr','국내 매도 세금(%)'],['fx_spread_pct','환전 비용(%)']];
+ return h('form',{onsubmit:e=>{e.preventDefault();const s={mode:$('mode').value,allocation:$('allocation').value,excluded:$('excluded').value.split(',')},cards={};G.forEach(([k])=>s[k]=Number($(k).value));
+  S.cards.forEach(k=>cards[k.key]={enabled:$('on-'+k.key).checked,weight:Number($('w-'+k.key).value),stop_loss:Number($('s-'+k.key).value),limits:Object.fromEntries(k.rules.map(r=>[r.id,Number($(k.key+r.id).value)]))});act('settings',{settings:s,cards},'저장했습니다')}},
+ h('h2',{},'어떤 투자법을 쓸까요?'),h('p',{class:'sub'},'여러 개를 함께 켤 수 있습니다. 바꾼 뒤 맨 아래 저장을 누르세요.'),S.cards.map(k=>h('div',{class:'card'},h('div',{class:'row'},h('h3',{},h('label',{for:'on-'+k.key,style:'font:inherit;color:inherit;margin:0'},k.name)),h('input',{type:'checkbox',id:'on-'+k.key,checked:k.enabled})),h('p',{class:'sub'},k.desc),h('p',{class:'sub'},'현재 배분 '+k.share+'%'),
+  h('details',{},h('summary',{},'세부 기준 바꾸기'),h('div',{class:'grid'},k.rules.map(r=>n(k.key+r.id,`${r.label}${r.unit?' ('+r.unit+')':''} ${r.op==='>='?'이상':'이하'}`,k.limits[r.id])),n('w-'+k.key,'직접 지정 비중',k.weight),n('s-'+k.key,'손절 기준(%, 0은 안 함)',k.stop_loss))))),
+ h('h2',{},'어떻게 운용할까요?'),h('div',{class:'card'},h('div',{class:'grid'},sel('mode','사고팔 때',c.mode,[['auto','알아서 매매'],['approve','먼저 물어보기']]),sel('allocation','투자법별 예산',c.allocation,[['auto','프로그램이 배분'],['manual','직접 정하기']]),G.slice(0,3).map(([k,l])=>n(k,l,c[k]))),h('details',{},h('summary',{},'고급 설정'),h('div',{class:'grid'},G.slice(3).map(([k,l])=>n(k,l,c[k])))),h('label',{for:'excluded'},'제외 종목 (쉼표로 구분)'),h('input',{id:'excluded',value:c.excluded.join(', ')}),h('p',{class:'sub'},'수수료·세금·환전 비용은 가정값입니다. 실제 운용 전에 본인 계좌 기준으로 바꾸세요.')),h('button',{class:'p',style:'width:100%'},'설정 저장'))},
+'기록'(){return[h('h2',{},'매매와 알림 기록'),h('div',{class:'card'},S.events.length?S.events.map(e=>h('p',{},h('small',{},e.ts.slice(0,16).replace('T',' ')+' '),e.msg)):'아직 기록이 없습니다.')]}};
+function unit(s){const x=S.stocks.find(x=>x.symbol===s);if($('hal'))$('hal').textContent=`평균 얼마에 샀나요? (${x.currency==='USD'?'달러':'원'})`}
+function go(t){tab=t;draw();scrollTo(0,0)}
+function draw(){$('src').textContent=`${S.source} · ${S.day} · 실제 주문 없음`;const b=$('stop');b.disabled=false;b.textContent=S.stopped?'정지 해제':'긴급 정지';b.onclick=()=>act('stop',{on:!S.stopped},S.stopped?'정지를 풀었습니다':'모든 매매를 멈췄습니다');
+ $('nav').replaceChildren(...TABS.map(t=>h('button',{type:'button',...(t===tab?{'aria-current':'page'}:{}),onclick:()=>go(t)},t)));$('main').replaceChildren(...[views[tab]()].flat(9).filter(Boolean));if(tab==='내 종목')unit($('hs').value)}
+load();
+</script></body></html>

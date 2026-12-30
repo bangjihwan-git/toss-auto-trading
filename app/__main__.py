@@ -1,0 +1,26 @@
+import argparse
+from pathlib import Path
+
+from .engine import Engine
+from .sample import SampleSource
+from .server import make
+from .store import Store
+
+
+def main():
+    a = argparse.ArgumentParser(prog="python3 -m app", description="성장주 가상 매매 프로그램")
+    a.add_argument("--port", type=int, default=8765)
+    a.add_argument("--db", default=str(Path(__file__).resolve().parent.parent / "data" / "paper.db"))
+    a.add_argument("--allow-host", help="외부에서 볼 때 쓰는 Tailscale 주소 (예: my-pc.example.ts.net)")
+    o = a.parse_args()
+    Path(o.db).parent.mkdir(parents=True, exist_ok=True)
+    store = Store(o.db)
+    srv = make(Engine(store, SampleSource(store)), o.port, o.allow_host)
+    print(f"http://127.0.0.1:{srv.server_address[1]} 에서 실행 중 (가상 매매·예시 데이터). 종료: Ctrl+C", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+main()
