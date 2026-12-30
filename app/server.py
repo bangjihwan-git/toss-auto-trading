@@ -55,6 +55,7 @@ def make(engine, port, allow_host=None):
         "run": lambda b: engine.run_cycle(),
         "next-day": locked(next_day), "test": locked(test),
         "autorun": lambda b: engine.set_autorun(b.get("mode")),
+        "ai-test": lambda b: engine.test_ai(),
         "import": lambda b: engine.import_holdings(),
         "accept-broker": lambda b: engine.accept_broker(),
         "stop": lambda b: engine.set_stop(b.get("on") is not False),

@@ -2,11 +2,13 @@
 import json
 import sqlite3
 import threading
-from datetime import date, datetime, timedelta
+import time
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal as D
 
 from . import report, scheduler
 from . import strategies as S
+from .openrouter import BATCH, AIError
 from .evaluate import MIN_COVERAGE, evaluate
 from .store import now
 from .virtual import BrokerTimeout, SourceError, VirtualAnalyzer, VirtualBroker, VirtualNotifier
@@ -21,14 +23,14 @@ DEFAULTS = {
     "max_sector_pct": 60,      # 한 업종이 차지할 최대 비중
     "earnings_days": 3,        # 실적 발표 며칠 전부터 새로 사지 않을지
     "max_buys_day": 15, "max_buy_day_pct": 90,  # 하루 매수 횟수와 금액(자산 대비) 상한
-    "ai_budget_month": 3000,   # 뉴스 분석 월 비용 한도(원)
+    "ai_calls_day": 40,        # 하루 AI 요청 상한. 0이면 AI를 쓰지 않는다 (OpenRouter 무료 한도는 하루 50회)
     "excluded": [],
     # 아래 비용은 가정값이다. 실제 운용 전에 본인 계좌의 값으로 바꿔야 한다.
     "fee_pct_kr": 0.015, "fee_pct_us": 0.1, "sell_tax_pct_kr": 0.2, "fx_spread_pct": 0.1,
 }
 RANGES = {"loss_limit": (1, 90), "buy_score": (1, 100), "sell_score": (0, 99), "max_symbol_pct": (1, 100),
           "cash_reserve_pct": (0, 90), "max_sector_pct": (10, 100), "earnings_days": (0, 30),
-          "max_buys_day": (1, 100), "max_buy_day_pct": (1, 100), "ai_budget_month": (0, 1000000),
+          "max_buys_day": (1, 100), "max_buy_day_pct": (1, 100), "ai_calls_day": (0, 1000),
           "fee_pct_kr": (0, 5), "fee_pct_us": (0, 5), "sell_tax_pct_kr": (0, 5), "fx_spread_pct": (0, 5)}
 WON = D(1)
 
@@ -54,10 +56,11 @@ def positive(v, label):
 
 
 class Engine:
-    def __init__(self, store, source):
+    def __init__(self, store, source, ai=None):
         self.s, self.src, self.lock = store, source, threading.RLock()
         self.broker = VirtualBroker(store, source)
-        self.ai, self.notifier = VirtualAnalyzer(), VirtualNotifier()
+        self.rules, self.notifier = VirtualAnalyzer(), VirtualNotifier()
+        self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
         self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
 
     # ---- 자료와 알림 ----
@@ -69,33 +72,81 @@ class Engine:
             return
         self.notifier.send(title, body)
 
-    def ai_used(self):
-        month = now()[:7]
-        return sum((D(r["cost"]) for r in self.s.rows("SELECT cost FROM analysis WHERE month=?", month)), D(0))
+    def ai_calls(self):
+        """오늘(OpenRouter 기준인 UTC) 보낸 요청 수."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        x = self.s.get("ai_calls") or {}
+        return today, x.get("n", 0) if x.get("day") == today else 0
+
+    def _ask_ai(self, titles):
+        """무료 모델을 차례로 시도한다. 모두 실패하면 마지막 오류를 낸다."""
+        error = None
+        for model in self.ai.models:
+            today, n = self.ai_calls()
+            if n >= self.settings()[0]["ai_calls_day"]:
+                raise error or AIError("오늘 정한 AI 요청 횟수를 다 썼습니다")
+            self.s.set("ai_calls", {"day": today, "n": n + 1})  # 실패해도 한도에 들어가므로 먼저 센다
+            try:
+                return self.ai.ask(model, titles)
+            except AIError as x:
+                error = x
+                if not x.next_model:
+                    break
+        raise error
+
+    def _analyze_news(self, companies):
+        """아직 AI가 읽지 않은 제목만 묶어서 보낸다. 실패해도 매매 점검은 낱말 규칙으로 계속한다."""
+        if not self.ai or not self.settings()[0]["ai_calls_day"] or time.monotonic() < self.ai_wait:
+            return
+        done = {r["title"] for r in self.s.rows("SELECT title FROM news_ai")}
+        titles = list(dict.fromkeys(a["title"] for c in companies.values() for a in c["articles"]
+                                    if a["title"] not in done))
+        for i in range(0, len(titles), BATCH):
+            part = titles[i:i + BATCH]
+            try:
+                got, model = self._ask_ai(part)
+            except AIError as x:
+                self.ai_wait = time.monotonic() + 600
+                self._ai_result(str(x))
+                return
+            for n, result in got.items():
+                self.s.run("INSERT OR REPLACE INTO news_ai VALUES(?,?,?,?)", part[n - 1], now(), model,
+                           json.dumps(result, ensure_ascii=False))
+            self._ai_result(None)
+
+    def _ai_result(self, error):
+        if error and error != self.s.get("ai_error"):
+            self.s.event("warn", f"AI 뉴스 분석 실패: {error}. 낱말 규칙으로 대신합니다")
+            self.notify("ai-" + now()[:10], "AI 뉴스 분석을 하지 못했습니다", f"{error}. 매매 점검은 낱말 규칙으로 계속합니다.")
+        self.s.set("ai_error", error)
+
+    def test_ai(self):
+        with self.lock:
+            if not self.ai:
+                raise UserError("OpenRouter 키가 없습니다. .env 파일에 키를 넣고 프로그램을 다시 실행하세요")
+            try:
+                got, model = self._ask_ai(["Sample company wins large AI chip order"])
+            except AIError as x:
+                self._ai_result(str(x))
+                raise UserError(str(x))
+            self.ai_wait = 0
+            self._ai_result(None)
+            self.s.event("info", f"AI 연결을 확인했습니다 ({model})")
 
     def _read_news(self, companies):
-        budget, used = D(str(self.settings()[0]["ai_budget_month"])), self.ai_used()
-        done = {r["article"]: json.loads(r["result"]) for r in self.s.rows("SELECT * FROM analysis")}
+        done = {r["title"]: r for r in self.s.rows("SELECT * FROM news_ai")} if self.ai else {}
         for c in companies.values():
-            news, skipped = [], 0
+            c["news"] = []
             for a in c.pop("articles"):
-                if a["id"] not in done:
-                    if used + self.ai.cost > budget:
-                        skipped += 1
-                        continue
-                    done[a["id"]] = self.ai.analyze(a["title"])
-                    used += self.ai.cost
-                    self.s.run("INSERT INTO analysis VALUES(?,?,?,?)", a["id"], now()[:7], str(self.ai.cost),
-                               json.dumps(done[a["id"]], ensure_ascii=False))
-                news.append({**a, **done[a["id"]]})
-            # 한도 때문에 못 읽은 기사가 있으면 뉴스가 없는 것이 아니라 모르는 것으로 둔다
-            c["news"] = None if skipped else news
-            if skipped:
-                self.notify("ai-budget-" + now()[:7], "이번 달 뉴스 분석 한도를 다 썼습니다",
-                            "일부 기업은 뉴스 없이 재무만으로 평가합니다.")
+                x = done.get(a["title"])
+                result = json.loads(x["result"]) if x else self.rules.analyze(a["title"])
+                c["news"].append({**a, **result, "by": x["model"] if x else self.rules.name})
 
-    def companies(self):
+    def companies(self, analyze=False):
+        """화면을 볼 때마다 요청이 나가지 않도록 AI 분석은 매매 점검 때만 한다."""
         cs = self.src.companies()
+        if analyze:
+            self._analyze_news(cs)
         self._read_news(cs)
         self._apply_actions(cs)
         self._seen = cs
@@ -161,7 +212,7 @@ class Engine:
 
     # ---- 설정 ----
     def settings(self):
-        conf = {**DEFAULTS, **self.s.get("settings", {})}
+        conf = {**DEFAULTS, **{k: v for k, v in self.s.get("settings", {}).items() if k in DEFAULTS}}
         cards = S.defaults()
         for k, v in self.s.get("cards", {}).items():
             cards[k].update({**v, "limits": {**cards[k]["limits"], **v.get("limits", {})}})
@@ -460,7 +511,7 @@ class Engine:
         """점검 한 번. 결과는 ok, error, stopped, mismatch 중 하나다."""
         with self.lock:
             try:
-                companies = self.companies()
+                companies = self.companies(analyze=True)
             except SourceError as x:
                 self.failed(str(x))
                 return "error"
@@ -788,9 +839,12 @@ class Engine:
                             if (x := report.build(self.s, days, names))],
                 "decisions": report.review(self.s, cs, today),
                 "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
-                "connections": [["시세·재무·공시", self.src.name], ["뉴스 분석", self.ai.name],
+                "connections": [["시세·재무·공시", self.src.name], ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
                                 ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
-                "ai_used": f"{self.ai_used():.0f}",
+                "ai": {"on": bool(self.ai), "models": self.ai.models if self.ai else [], "calls": self.ai_calls()[1],
+                       "error": self.s.get("ai_error") if self.ai else None,
+                       "read": [sum(n["by"] != self.rules.name for c in cs.values() for n in c["news"]),
+                                sum(len(c["news"]) for c in cs.values())]},
                 "test": {"fill": self.broker.scenario(), "outage": self.s.get("v_outage", False)},
                 "stocks": [{"symbol": x["symbol"], "name": x["name"], "currency": x["currency"],
                             "price": str(x["price"])} for x in cs.values()],

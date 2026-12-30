@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -8,11 +9,13 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 from app import strategies as S
 from app.engine import Engine, UserError
 from app.evaluate import evaluate
 from app import scheduler
+from app.openrouter import AIError, OpenRouter, parse
 from app.server import make
 from app.store import Store
 from app.toss import TossError, TossReader
@@ -304,17 +307,6 @@ class Operations(unittest.TestCase):
         self.assertEqual(e.run_cycle(), "ok")
         self.assertIsNone(e.state()["last_error"])
 
-    def test_news_budget(self):
-        e = new()
-        e.save_settings({"ai_budget_month": 0}, {})
-        self.assertIsNone(e.companies()["KR-A"]["news"])
-        self.assertEqual(e.ai_used(), 0)
-        e.save_settings({"ai_budget_month": 3000}, {})
-        e.companies()
-        used = e.ai_used()
-        e.companies()
-        self.assertTrue(used > 0 and e.ai_used() == used)  # 같은 기사는 한 번만 분석
-
     def test_no_buy_before_earnings(self):
         e = new()
         for _ in range(40):
@@ -359,6 +351,131 @@ class Operations(unittest.TestCase):
             st.db.executescript("DROP TABLE vb_hold; DROP TABLE vb_orders; DELETE FROM settings WHERE key='vb_seeded';")
             self.assertEqual(Engine(st, VirtualSource(st)).reconcile(e.companies()), [])
             st.db.close()
+
+
+class FakeRouter:
+    """OpenRouter를 흉내 내는 로컬 서버. replies에 넣은 순서대로 답한다."""
+
+    def __init__(self, *replies):
+        self.seen, outer, queue = [], self, list(replies)
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.seen.append((body, dict(self.headers)))
+                x = queue.pop(0) if len(queue) > 1 else queue[0]
+                if callable(x):
+                    x = x(json.loads(body["messages"][1]["content"]))
+                code, out = x if isinstance(x, tuple) else (200, {"model": body["model"], "choices": [{"message": {"content": x}}]})
+                self.send_response(code)
+                if code == 302:
+                    self.send_header("Location", out)
+                self.end_headers()
+                self.wfile.write(json.dumps(out).encode())
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        self.ai = OpenRouter("SECRET-KEY", ("a/one:free", "b/two:free"), f"http://127.0.0.1:{self.srv.server_address[1]}", 5)
+        return self
+
+    def __exit__(self, *a):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def engine(self):
+        st = Store(":memory:")
+        e = Engine(st, VirtualSource(st), self.ai)
+        e.deposit(100000)
+        return e
+
+
+def good(items):
+    return "```json\n" + json.dumps({"items": [{"n": x["n"], "tone": 1, "themes": ["AI", "없는 주제"]} for x in items]}) + "\n```"
+
+
+class NewsAI(unittest.TestCase):
+    def test_each_title_is_sent_once_and_only_titles(self):
+        with FakeRouter(good) as f:
+            e = f.engine()
+            e.save_holding("KR-D", 77, 91234)
+            e.state()
+            self.assertEqual(f.seen, [])  # 화면만 봐서는 요청하지 않음
+            self.assertEqual(e.run_cycle(), "ok")
+            n = len(f.seen)
+            e.run_cycle()
+            e.state()
+            self.assertEqual((len(f.seen), e.ai_calls()[1]), (n, n))
+            titles = {a["title"] for c in e.src.companies().values() for a in c["articles"]}
+            sent = [x["title"] for body, _ in f.seen for x in json.loads(body["messages"][1]["content"])]
+            self.assertEqual(sorted(sent), sorted(titles))
+            raw = json.dumps([b for b, _ in f.seen], ensure_ascii=False)
+            for private in ("KR-D", "91234", "100000", "SECRET-KEY"):
+                self.assertNotIn(private, raw)
+            news = e.companies()["KR-D"]["news"][0]
+            self.assertEqual((news["tone"], news["themes"], news["by"]), (1, ["AI"], "a/one:free"))
+            self.assertNotIn("SECRET-KEY", json.dumps(e.state(), default=str))
+
+    def test_falls_back_to_second_model(self):
+        for bad in ((429, {}), (404, {}), (200, {"error": {"code": 502}}), (200, {"choices": []}), (200, []), "죄송합니다", '{"items":[]}'):
+            with FakeRouter(bad, good) as f:
+                self.assertEqual(f.engine().run_cycle(), "ok")
+                self.assertEqual([b["model"] for b, _ in f.seen][:2], ["a/one:free", "b/two:free"])
+
+    def test_failure_keeps_trading_with_rules_and_waits(self):
+        with FakeRouter((401, {"error": "SECRET-KEY"})) as f:
+            e = f.engine()
+            self.assertEqual(e.run_cycle(), "ok")
+            self.assertTrue(e.s.positions())
+            self.assertEqual(len(f.seen), 1)  # 키 문제는 다른 모델로 반복하지 않음
+            e.run_cycle()
+            self.assertEqual(len(f.seen), 1)  # 10분 동안 다시 묻지 않음
+            self.assertEqual({n["by"] for c in e.companies().values() for n in c["news"]}, {"낱말 규칙"})
+            self.assertIn("키", e.state()["ai"]["error"])
+            with self.assertRaises(UserError):
+                e.test_ai()
+
+    def test_daily_cap(self):
+        with FakeRouter((500, {})) as f:
+            e = f.engine()
+            e.save_settings({"ai_calls_day": 3}, {})
+            for _ in range(5):
+                e.ai_wait = 0
+                e.run_cycle()
+            self.assertEqual(len(f.seen), 3)
+            e.save_settings({"ai_calls_day": 0}, {})
+            e.ai_wait = 0
+            e.run_cycle()
+            self.assertEqual(len(f.seen), 3)
+
+    def test_bad_items_are_dropped(self):
+        got = parse(json.dumps({"items": [{"n": 1, "tone": 1, "themes": "AI"}, {"n": 2, "tone": 5}, {"n": 9, "tone": 1},
+                                          {"n": True, "tone": 1}, {"n": 3, "tone": "1"}, 7]}), 3)
+        self.assertEqual(got, {1: {"tone": 1, "themes": []}})
+
+    def test_key_does_not_follow_redirect(self):
+        with FakeRouter(good) as other, FakeRouter((302, other.ai.url)) as f:
+            with self.assertRaises(AIError):
+                f.ai.ask("a/one:free", ["x"])
+            self.assertEqual(other.seen, [])
+
+    def test_env_file_and_free_only(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ"):
+            for k in ("OPENROUTER_API_KEY", "OPENROUTER_MODELS"):
+                os.environ.pop(k, None)
+            p = Path(d) / ".env"
+            self.assertIsNone(OpenRouter.from_env(p))
+            p.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+            self.assertIsNone(OpenRouter.from_env(p))
+            p.write_text('# 메모\nOPENROUTER_API_KEY="k1"\nOPENROUTER_MODELS=\n', encoding="utf-8-sig")  # 메모장 저장 형식
+            self.assertEqual(OpenRouter.from_env(p).models[0], "google/gemma-4-31b-it:free")
+            p.write_text("OPENROUTER_API_KEY=k1\nOPENROUTER_MODELS=a/x:free, a/paid\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                OpenRouter.from_env(p)
 
 
 class Schedule(unittest.TestCase):
