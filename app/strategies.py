@@ -45,8 +45,8 @@ def defaults():
 def metrics(c):
     """원본 지표에 계산 지표를 더한다. 계산할 수 없으면 None이며 추정하지 않는다."""
     m = dict(c)
-    price, high = float(c["price"]), c.get("high52")
-    m["near_high"] = round(price / float(high) * 100, 1) if high else None
+    price, high = c.get("price"), c.get("high52")
+    m["near_high"] = round(float(price) / float(high) * 100, 1) if price and high else None
     per, g = c.get("per"), c.get("eps_growth")
     m["peg"] = round(per / g, 2) if per and per > 0 and g and g > 0 else None
     news = c.get("news")

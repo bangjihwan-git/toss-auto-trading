@@ -6,6 +6,22 @@ from decimal import Decimal as D
 PERIODS = ((7, "1주"), (30, "1개월"), (365, "1년"))
 
 
+def curve(store):
+    """그래프용 누적 수익률. 보고서와 같이 추가 입금은 수익으로 세지 않는다."""
+    out, level, before = [], 1.0, None
+    for r in store.rows("SELECT * FROM equity ORDER BY day"):
+        e, p = D(r["equity"]), D(r["principal"])
+        if p <= 0:
+            continue
+        if before is None:
+            level = float(e / p)
+        elif before[0]:
+            level *= float((e - (p - before[1])) / before[0])
+        before = (e, p)
+        out.append({"day": r["day"], "pct": round((level - 1) * 100, 2)})
+    return out
+
+
 def build(store, days, names):
     rows = store.rows("SELECT e.*, d.kr, d.us, d.strategies FROM equity e LEFT JOIN daily d ON d.day=e.day ORDER BY e.day")
     rows = [r for r in rows if D(r["principal"]) > 0]
@@ -31,11 +47,14 @@ def build(store, days, names):
     first = {} if not before else json.loads(used[0]["strategies"] or "{}")
     last = json.loads(used[-1]["strategies"] or "{}")
     op = ">" if before else ">="
-    trades = store.rows(f"SELECT side,cost_krw FROM trades WHERE day{op}?", used[0]["day"])
+    trades = store.rows(f"SELECT side,cost_krw,client_id FROM trades WHERE day{op}?", used[0]["day"])
+    def orders(side):  # 나눠서 체결된 주문도 한 번으로 센다
+        return len({t["client_id"].split("#")[0] for t in trades if t["side"] == side})
+
     covered = (end - date.fromisoformat(used[0]["day"])).days
     return {"days": days, "covered": covered, "complete": bool(before), "return_pct": round((level - 1) * 100, 2),
             "kr": index("kr"), "us": index("us"), "max_drop": round(drop * 100, 2),
-            "buys": sum(t["side"] == "BUY" for t in trades), "sells": sum(t["side"] == "SELL" for t in trades),
+            "buys": orders("BUY"), "sells": orders("SELL"),
             "cost": f"{sum((D(t['cost_krw']) for t in trades), D(0)):.0f}",
             "strategies": [{"name": names[k], "pnl": f"{D(v) - D(first.get(k, '0')):.0f}"} for k, v in last.items()]}
 

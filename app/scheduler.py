@@ -56,23 +56,38 @@ class Scheduler(threading.Thread):
         self.e, self.retry, self.demo_at, self.beat = engine, 0, 0, 0
         self.quit = threading.Event()
 
+    def note(self, fn):
+        """오류를 기록하다가 또 오류가 나도 자동 실행이 끝나지 않게 한다. 기록이 안 되면 화면이 멈춤을 알린다."""
+        try:
+            with self.e.lock:
+                fn()
+        except Exception:
+            pass
+
     def read_news(self):
         while not self.quit.wait(5):
             try:
+                self.e.refresh_dart()
+            except Exception as x:
+                name = type(x).__name__
+                self.note(lambda: self.e.s.event("warn", f"DART 자료를 처리하지 못했습니다 ({name})"))
+                self.quit.wait(300)
+            try:
                 self.e.refresh_news()
             except Exception as x:
-                self.e.ai_wait = time.monotonic() + 600
-                self.e._ai_result(f"내부 오류 ({type(x).__name__})")
+                self.e.ai_wait, name = time.monotonic() + 600, type(x).__name__
+                self.note(lambda: self.e._ai_result(f"내부 오류 ({name})"))
 
     def run(self):
+        self.e.tick_at = time.monotonic()
         threading.Thread(target=self.read_news, daemon=True).start()
         while not self.quit.wait(2):
             try:
                 self.tick(datetime.now(timezone.utc), time.monotonic())
-            except Exception as x:  # 한 번의 오류로 자동 실행이 조용히 끝나지 않게 한다
-                self.retry = time.monotonic() + 300
-                with self.e.lock:
-                    self.e.failed(f"자동 실행 중 내부 오류 ({type(x).__name__})")
+                self.e.tick_at = time.monotonic()
+            except Exception as x:
+                self.retry, name = time.monotonic() + 300, type(x).__name__
+                self.note(lambda: self.e.failed(f"자동 실행 중 내부 오류 ({name})"))
 
     def tick(self, now, mono):
         e = self.e

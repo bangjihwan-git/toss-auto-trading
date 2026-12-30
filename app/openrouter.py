@@ -30,20 +30,20 @@ class AIError(Exception):
         self.next_model = next_model  # 다른 모델로 다시 해볼 만한 오류인지
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None  # 키가 다른 주소로 넘어가지 않게 한다
 
 
-def load_env(path):
-    """.env에서 OPENROUTER_ 로 시작하는 값만 읽는다. 이미 있는 환경변수가 우선이다."""
+def load_env(path, prefix="OPENROUTER_"):
+    """.env에서 prefix로 시작하는 값만 읽는다. 이미 있는 환경변수가 우선이다."""
     found = {}
     if Path(path).is_file():
         for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
             k, sep, v = line.strip().partition("=")
-            if sep and k.strip().startswith("OPENROUTER_"):
+            if sep and k.strip().startswith(prefix):
                 found[k.strip()] = v.strip().strip("\"'")
-    return {**found, **{k: v for k, v in os.environ.items() if k.startswith("OPENROUTER_")}}
+    return {**found, **{k: v for k, v in os.environ.items() if k.startswith(prefix)}}
 
 
 def parse(text, count):
@@ -72,7 +72,7 @@ class OpenRouter:
         self.models = [m for m in models if m.endswith(":free")]
         if not self.models or len(self.models) != len(models):
             raise ValueError("OPENROUTER_MODELS에는 ':free'로 끝나는 무료 모델만 쓸 수 있습니다")
-        self._open = urllib.request.build_opener(_NoRedirect).open
+        self._open = urllib.request.build_opener(NoRedirect).open
 
     @classmethod
     def from_env(cls, path):

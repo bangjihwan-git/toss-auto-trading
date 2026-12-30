@@ -1,21 +1,32 @@
+import gzip
+import http.client
+import io
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
+from app import report
 from app import strategies as S
+from app.auth import Auth, set_password
 from app.engine import Engine, UserError
 from app.evaluate import evaluate
 from app import scheduler
+from app.dart import Dart, DartError, measure, read_accounts
 from app.openrouter import AIError, OpenRouter, parse
 from app.server import make
 from app.store import Store
@@ -294,6 +305,248 @@ class Account(unittest.TestCase):
         self.assertEqual(e.s.cash(), paid)
 
 
+class Recovery(unittest.TestCase):
+    """검토에서 찾은 문제가 다시 생기지 않는지 확인한다."""
+
+    def waiting(self, e, status, sent, minutes=60):
+        ts = (datetime.now().astimezone() - timedelta(minutes=minutes)).isoformat()
+        e.s.run("INSERT INTO orders(ts,day,client_id,strategy,symbol,side,qty,limit_krw,status,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ts, e.src.day(), "x1", "lynch", "KR-A", "BUY", "10", "190000", status, json.dumps({"summary": "t"}))
+        if sent:
+            e.broker.place("x1", "KR-A", "BUY", D(10))
+
+    def test_order_left_by_crash_is_settled(self):
+        for status in ("NEW", "UNKNOWN"):
+            e = new(1000000)
+            self.waiting(e, status, sent=True)
+            e._sync_orders(e.companies())
+            self.assertEqual(e.s.positions()["lynch", "KR-A"]["qty"], 10)
+            self.assertLess(e.s.cash(), 1000000)  # 산 만큼 현금이 줄어야 한다
+            self.assertEqual(e.open_orders(), [])
+            e = new(1000000)
+            self.waiting(e, status, sent=False)
+            e._sync_orders(e.companies())
+            self.assertEqual((e.open_orders(), e.free_cash()), ([], 1000000))  # 묶인 돈이 풀린다
+
+    def test_accept_refuses_while_result_is_unknown(self):
+        e = new(1000000)
+        e.s.set("v_fill", "lost")
+        e.run_cycle()
+        with self.assertRaisesRegex(UserError, "확인할 수 없어"):
+            e.accept_broker()
+        e.s.set("v_fill", "normal")
+        e.accept_broker()
+        self.assertLess(e.s.cash(), 1000000)
+        self.assertEqual(e.run_cycle(), "ok")
+
+    def test_interrupted_split_is_retried(self):
+        e = new()
+        e.run_cycle()
+        sym = next(iter(e.s.positions()))[1]
+        before, split = e.equity(e.companies()), e.broker.split
+        e.src.add_action("split", sym, 5)
+        e.broker.split = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        with self.assertRaises(sqlite3.OperationalError):
+            e.companies()
+        self.assertEqual(e.s.rows("SELECT * FROM actions"), [])
+        e.broker.split = split
+        self.assertAlmostEqual(float(e.equity(e.companies()) / before), 1, places=3)
+        self.assertEqual(e.run_cycle(), "ok")
+
+    def test_nothing_is_bought_or_sold_while_stopped(self):
+        e = new(1000000)
+        e.companies()
+        self.waiting(e, "UNKNOWN", sent=False, minutes=0)
+        e.set_stop(True)
+        e.run_cycle()
+        self.assertEqual((e.s.rows("SELECT * FROM trades"), e.open_orders()), ([], []))
+        e = new(1000000)
+        e.run_cycle()
+        k, sym = next(iter(e.s.positions()))
+        e.s.set("v_fill", "partial")
+        e.sell(k, e.companies()[sym], {"summary": "t"}, "s1")
+        e.s.set("v_fill", "normal")
+        n = len(e.s.rows("SELECT * FROM trades"))
+        e.set_stop(True)
+        e.run_cycle()
+        self.assertEqual((len(e.s.rows("SELECT * FROM trades")), e.open_orders()), (n, []))
+
+    def test_proposals_survive_other_market_and_loss_guard(self):
+        e = new(3000000)
+        e.save_settings({"mode": "approve"}, {})
+        e.run_cycle(("US",))
+        waiting = "SELECT symbol FROM proposals WHERE status='pending' AND kind='buy' AND symbol LIKE 'US%'"
+        n = len(e.s.rows(waiting))
+        e.src.advance()
+        e.run_cycle(("KR",))
+        self.assertTrue(n and len(e.s.rows(waiting)) == n)
+        e = new(1000000)
+        e.run_cycle()
+        e.save_settings({"mode": "approve"}, {})
+        e.src.shock(20)
+        e.src.advance()
+        e.run_cycle()
+        left = [(p["strategy"], p["symbol"], p["kind"]) for p in e.s.rows("SELECT * FROM proposals WHERE status='pending'")]
+        self.assertTrue(any(k == "sell" for *_, k in left) and any(k == "review" for *_, k in left))
+        self.assertEqual(len({x[:2] for x in left}), len(left))  # 한 보유분에 두 가지를 묻지 않는다
+
+    def test_rebuy_after_sale(self):
+        def blocked(exit, change=0, days=1, split=None):
+            e = new(1000000)
+            c = e.companies()["KR-B"]
+            e.buy("lynch", c, D(100000), {"summary": "t"}, "b")
+            e.sell("lynch", c, {"summary": "t", **({"exit": exit} if exit else {})}, "s")
+            if split:
+                e.src.add_action("split", "KR-B", split)
+                e.companies()
+            for _ in range(days):
+                e.src.advance()
+            cs = e.companies()
+            cs["KR-B"]["price"] = c["price"] / (split or 1) * (1 + D(change) / 100)
+            return ("lynch", "KR-B") in e._not_yet(cs, e.settings()[0], e.src.day())
+
+        self.assertTrue(blocked("stop", 4))
+        self.assertFalse(blocked("stop", 5))          # 기다리는 날 없이 다음 거래일부터 살 수 있다
+        self.assertTrue(blocked("stop", 50, days=0))  # 판 당일은 안 된다
+        self.assertFalse(blocked("stop", -20, days=25))  # 30일이 지나면 평소 기준
+        self.assertTrue(blocked(None, 4))             # 직접 판 종목도 손절과 같다
+        self.assertFalse(blocked("score", -20))
+        self.assertTrue(blocked("score", days=0))
+        self.assertTrue(blocked("stop", 4, split=5))
+        self.assertFalse(blocked("stop", 5, split=5))
+
+    def test_stop_loss_is_not_bought_back_while_falling(self):
+        e = new(1000000)
+        e.run_cycle()
+        e.save_settings({"loss_limit": 90}, {})
+        e.src.shock(10)
+        e.src.advance()
+        e.run_cycle()
+        stops = [t for t in e.s.rows("SELECT * FROM trades WHERE side='SELL'") if json.loads(t["reason"])["exit"] == "stop"]
+        self.assertTrue(stops)
+        e.src.shock(3)
+        e.src.advance()
+        e.run_cycle()
+        for t in stops:
+            self.assertNotIn((t["strategy"], t["symbol"]), e.s.positions())
+
+    def test_scheduler_survives_database_errors(self):
+        e = new()
+        s = scheduler.Scheduler(e)
+        s.quit.wait = mock.Mock(side_effect=[False, False, True])
+        s.tick = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        e.failed = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        s.read_news = lambda: None
+        s.run()  # 예외가 새어 나오면 실패
+        self.assertEqual(s.tick.call_count, 2)
+        e.tick_at = time.monotonic() - 200
+        self.assertTrue(e.state()["stalled"])
+
+    def test_history_ignores_deposits_and_empty_days(self):
+        e = new(0)
+        e.run_cycle()
+        self.assertEqual(e.state()["history"], [])
+        e.deposit(100000)
+        for i in range(6):
+            e.src.advance()
+            if i == 3:
+                e.deposit(500000)
+            e.run_cycle()
+        st = e.state()
+        self.assertAlmostEqual(st["history"][-1]["pct"], st["reports"][-1]["return_pct"], places=1)
+
+    def test_errors_do_not_hide_trades(self):
+        e = new()
+        e.run_cycle()
+        n = len(e.state()["trades"])
+        e.src.outage(True)
+        for _ in range(70):
+            e.run_cycle()
+        st = e.state()
+        self.assertEqual(len(st["trades"]), n)
+        self.assertEqual(sum("연결하지 못했습니다" in x["msg"] for x in st["events"]), 1)
+        e = new(1000000)
+        e.s.set("v_fill", "partial")
+        e.run_cycle()
+        e._sync_orders(e.companies())
+        e.snapshot(e.companies())
+        self.assertEqual(report.build(e.s, 7, {k: k for k in S.CARDS})["buys"], len(e.s.rows("SELECT * FROM orders")))
+
+    def test_same_database_cannot_run_twice(self):
+        root = Path(__file__).resolve().parent.parent
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+        with tempfile.TemporaryDirectory() as d:
+            args = [sys.executable, "-m", "app", "--port", "0", "--db", str(Path(d) / "a.db")]
+            first = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                while b"127.0.0.1" not in first.stdout.readline():
+                    self.assertIsNone(first.poll())
+                again = subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=30)
+                self.assertEqual(again.returncode, 2)
+                self.assertIn("이미 실행 중", again.stderr.decode("utf-8"))
+            finally:
+                first.terminate()
+                first.wait(10)
+                first.stdout.close()
+            out = subprocess.run([*args, "--allow-host", "x.ts.net"], cwd=root, env=env, capture_output=True, timeout=30)
+            self.assertIn("--set-password", out.stderr.decode("utf-8"))  # 비밀번호 없이는 밖에 열지 않는다
+
+
+class Login(unittest.TestCase):
+    PW = "test-only-password"
+
+    def setUp(self):
+        self.e = new()
+        set_password(self.e.s, self.PW)
+        self.srv = make(self.e, 0, "HTTPS://My-PC.example.ts.net/", Auth.load(self.e.s))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def call(self, path, body=None, **headers):
+        port = self.srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body),
+                  {"Host": f"127.0.0.1:{port}", "X-App": "1", **headers})
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r, raw
+
+    def test_only_logged_in_people_can_see_or_act(self):
+        for path, body in (("/api/state", None), ("/api/deposit", {"amount": 1}), ("/api/stop", {}), ("/api/none", {})):
+            r, raw = self.call(path, body)
+            self.assertEqual(r.status, 401)
+            self.assertNotIn(b"equity", raw)
+        self.assertEqual(self.e.s.principal(), 100000)
+        self.assertEqual(self.call("/api/login", {"password": self.PW}, **{"X-App": ""})[0].status, 403)
+        r, _ = self.call("/api/login", {"password": self.PW}, Host="my-pc.example.ts.net")
+        cookie = r.getheader("Set-Cookie")
+        for flag in ("HttpOnly", "SameSite=Strict", "Secure"):
+            self.assertIn(flag, cookie)
+        cookie = cookie.split(";")[0]
+        r, raw = self.call("/api/state", Cookie=cookie)
+        self.assertEqual((r.status, json.loads(raw)["secured"]), (200, True))
+        self.assertNotIn(self.e.s.get("login")["hash"].encode(), raw)
+        self.assertEqual(self.call("/api/state", Cookie="session=wrong")[0].status, 401)
+        self.assertEqual(self.call("/api/logout", {}, Cookie=cookie)[0].status, 200)
+        self.assertEqual(self.call("/api/state", Cookie=cookie)[0].status, 401)
+
+    def test_guessing_is_slowed_down(self):
+        for _ in range(4):
+            self.assertIn("맞지 않습니다", self.call("/api/login", {"password": "wrong"})[1].decode())
+        self.assertIn("잠갔습니다", self.call("/api/login", {"password": None})[1].decode())
+        self.assertEqual(self.call("/api/login", {"password": self.PW})[0].status, 401)  # 잠긴 동안은 맞아도 안 된다
+        self.assertTrue(self.e.s.rows("SELECT * FROM notices WHERE key LIKE 'login-%'"))
+
+    def test_password_rules_and_storage(self):
+        with self.assertRaises(ValueError):
+            set_password(self.e.s, "short")
+        self.assertNotIn(self.PW, json.dumps(self.e.s.rows("SELECT * FROM settings")))
+
+
 class Operations(unittest.TestCase):
     def test_outage_is_reported_and_recovers(self):
         e = new()
@@ -515,6 +768,158 @@ class NewsAI(unittest.TestCase):
                 OpenRouter.from_env(p)
 
 
+class FakeDart:
+    """DART를 흉내 내는 로컬 서버. fin은 {(연도, 구분): 재무 줄}."""
+    KEY = "k" * 40
+
+    def __init__(self, fin=None, status=None):
+        self.fin, self.status, self.seen, outer = fin or {}, status, [], self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                u = urllib.parse.urlparse(self.path)
+                q = dict(urllib.parse.parse_qsl(u.query))
+                outer.seen.append((u.path, q))
+                out = outer.answer(u.path, q)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(out if isinstance(out, bytes) else json.dumps(out).encode())
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def answer(self, path, q):
+        if path == "/corpCode.xml":
+            if self.status:
+                return f"<result><status>{self.status}</status></result>".encode()
+            corps = [("00000001", "가짜전자", "000001"), ("00000002", "가짜전자우주", "000002"), ("00000003", "비상장", " ")]
+            xml = "<result>" + "".join(f"<list><corp_code>{c}</corp_code><corp_name>{n}</corp_name><stock_code>{s}</stock_code></list>"
+                                       for c, n, s in corps) + "</result>"
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                z.writestr("CORPCODE.xml", xml)
+            return b.getvalue()
+        if self.status:
+            return {"status": self.status, "message": self.KEY}
+        rows = ([{"report_nm": "주요사항보고서(유상증자결정)  ", "rcept_dt": "20261201", "rcept_no": "20261201000001"}]
+                if path == "/list.json" else self.fin.get((int(q["bsns_year"]), q["fs_div"])))
+        return {"status": "000", "list": rows} if rows else {"status": "013"}
+
+    def __enter__(self):
+        self.dart = Dart(self.KEY, f"http://127.0.0.1:{self.srv.server_address[1]}/", 5)
+        return self
+
+    def __exit__(self, *a):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def engine(self):
+        st = Store(":memory:")
+        return Engine(st, VirtualSource(st), None, self.dart)
+
+
+def fin(rev, net, equity, debt):
+    def row(div, account, name, v):
+        return {"sj_div": div, "account_id": account, "account_nm": name, "currency": "KRW",
+                **dict(zip(("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount"), map(str, v)))}
+    return [row("SCE", "ifrs-full_Equity", "자본", (1, 1, 1)), row("IS", "ifrs-full_Revenue", "매출액", rev),
+            row("IS", "-표준계정코드 미사용-", "영업이익(손실)", net), row("CIS", "ifrs_ProfitLoss", "순이익", net),
+            row("BS", "ifrs-full_Equity", "자본총계", equity), row("BS", "ifrs-full_Liabilities", "부채총계", debt)]
+
+
+Y = date.today().year - 1
+
+
+class RealCompanies(unittest.TestCase):
+    FIN = {(Y, "CFS"): fin((1200, 1000, 900), (150, 100, 90), (1000, 1000, 900), (500, 1, 1)),
+           (Y - 3, "CFS"): fin((800, 700, 600), (80, 70, 60), (800, 700, 600), (1, 1, 1))}
+
+    def test_reads_financials_and_disclosures_without_trading(self):
+        with FakeDart(self.FIN) as f:
+            e = f.engine()
+            e.add_real("000001")
+            x = e.state()["dart"]["items"][0]
+            self.assertEqual(x["metrics"], {"rev_growth": 20.0, "eps_growth": 50.0, "roe_avg": 11.0, "roe_min": 10.0,
+                                            "debt_ratio": 50.0})
+            self.assertEqual([y["year"] for y in x["years"]], [Y - i for i in range(5)])
+            self.assertEqual((x["basis"], x["years"][0]["operating"]), ("연결", 150))
+            self.assertEqual((x["disclosures"][0]["title"], x["disclosures"][0]["tone"]), ("주요사항보고서(유상증자결정)", -1))
+            buffett = next(v for v in x["views"] if v["name"] == "워런 버핏식")
+            self.assertEqual((buffett["known"], buffett["total"]), (4, 5))  # PER은 주가가 없어 확인하지 않음
+            self.assertNotIn("000001", e.companies())
+            n = len(f.seen)
+            e.state()
+            e.refresh_dart()
+            self.assertEqual(len(f.seen), n)  # 화면을 보거나 자료가 새것이면 다시 요청하지 않음
+            self.assertNotIn(f.KEY, json.dumps(e.state(), default=str))
+            e.delete_real("000001")
+            self.assertEqual(e.state()["dart"]["items"], [])
+
+    def test_separate_statements_and_older_year(self):
+        with FakeDart({(Y - 1, "OFS"): self.FIN[(Y, "CFS")]}) as f:
+            got = f.dart.report("00000001")
+            self.assertEqual((got["basis"], got["years"][0]["year"]), ("개별", Y - 1))
+            self.assertIsNone(got["metrics"]["roe_avg"])  # 5년치가 없으면 평균을 만들지 않음
+
+    def test_missing_values_are_not_invented(self):
+        a = read_accounts([{"sj_div": "IS", "account_id": "ifrs-full_Revenue", "thstrm_amount": "1,000", "frmtrm_amount": ""}])
+        self.assertEqual((a["revenue"], a["net"]), ([1000, None, None], [None] * 3))
+        year = {"revenue": 10, "net": 5, "equity": -1, "debt": 3}
+        self.assertEqual(set(measure([year, {**year, "net": -5, "revenue": 0}]).values()), {None})
+        with FakeDart() as f:
+            e = f.engine()
+            e.add_real("가짜 전자")
+            self.assertEqual(e.state()["dart"]["items"][0]["years"], [])
+
+    def test_search(self):
+        with FakeDart(self.FIN) as f:
+            e = f.engine()
+            for q, word in (("가짜", "000002"), ("비상장", "찾지 못했습니다"), ("", "입력")):
+                with self.assertRaisesRegex(UserError, word):
+                    e.add_real(q)
+            e.add_real("가짜전자")  # 이름이 정확히 같으면 비슷한 회사가 있어도 고른다
+            with self.assertRaisesRegex(UserError, "이미"):
+                e.add_real("000001")
+            self.assertEqual([p for p, _ in f.seen].count("/corpCode.xml"), 1)
+        with self.assertRaisesRegex(UserError, "인증키"):
+            new().add_real("000001")
+
+    def test_failure_keeps_old_data_and_hides_key(self):
+        with FakeDart(self.FIN) as f:
+            e = f.engine()
+            e.add_real("000001")
+            f.status = "010"
+            e.refresh_dart("000001")
+            x = e.state()["dart"]["items"][0]
+            self.assertIn("등록되지 않은", x["error"])
+            self.assertEqual(x["metrics"]["rev_growth"], 20.0)
+            n = len(f.seen)
+            e.refresh_dart()
+            self.assertEqual(len(f.seen), n)  # 실패 직후 되풀이하지 않음
+            self.assertNotIn(f.KEY, json.dumps(e.state(), default=str))
+            with self.assertRaisesRegex(DartError, "등록되지 않은"):
+                f.dart.corps()
+        with self.assertRaisesRegex(DartError, "연결하지 못했거나") as x:
+            f.dart.report("00000001")
+        self.assertNotIn(f.KEY, str(x.exception))
+
+    def test_env_key(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ"):
+            os.environ.pop("DART_API_KEY", None)
+            p = Path(d) / ".env"
+            p.write_text("OPENROUTER_API_KEY=x\n", encoding="utf-8")
+            self.assertIsNone(Dart.from_env(p))
+            p.write_text("DART_API_KEY=short\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as x:
+                Dart.from_env(p)
+            self.assertNotIn("short", str(x.exception))
+            p.write_text("DART_API_KEY=" + "a1" * 20 + "\n", encoding="utf-8")
+            self.assertTrue(Dart.from_env(p))
+
+
 class Schedule(unittest.TestCase):
     never = staticmethod(lambda m, d: d.weekday() >= 5)
 
@@ -612,6 +1017,41 @@ class Web(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class WebSafety(unittest.TestCase):
+    def setUp(self):
+        self.e = new()
+        self.srv = make(self.e, 0)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_compressed_answer_is_the_same(self):
+        r = urllib.request.urlopen(urllib.request.Request(self.url + "/api/state", headers={"Accept-Encoding": "gzip"}))
+        packed, plain = r.read(), urllib.request.urlopen(self.url + "/api/state").read()
+        self.assertEqual(r.headers["Content-Encoding"], "gzip")
+        self.assertEqual(json.loads(gzip.decompress(packed)), json.loads(plain))
+        self.assertLess(len(packed), len(plain) / 3)
+
+    def test_state_error_is_answered(self):
+        self.e.state = mock.Mock(side_effect=ValueError("x"))
+        with mock.patch("sys.stderr"), self.assertRaises(urllib.error.HTTPError) as x:
+            urllib.request.urlopen(self.url + "/api/state")
+        self.assertEqual(x.exception.code, 500)
+        x.exception.close()
+
+    def test_practice_is_blocked_during_real_schedule(self):
+        self.e.set_autorun("schedule")
+        for path, body in (("next-day", b"{}"), ("test", b'{"kind":"shock"}')):
+            with self.assertRaises(urllib.error.HTTPError) as x:
+                urllib.request.urlopen(urllib.request.Request(self.url + "/api/" + path, body, {"X-App": "1"}))
+            self.assertEqual(x.exception.code, 400)
+            x.exception.close()
+        self.assertEqual(self.e.src.index(), 0)
 
 
 class Toss(unittest.TestCase):

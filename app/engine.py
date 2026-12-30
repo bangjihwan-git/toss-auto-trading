@@ -8,6 +8,7 @@ from decimal import ROUND_DOWN, Decimal as D
 
 from . import report, scheduler
 from . import strategies as S
+from .dart import DartError
 from .openrouter import BATCH, AIError
 from .evaluate import MIN_COVERAGE, evaluate
 from .store import now
@@ -22,7 +23,9 @@ DEFAULTS = {
     "cash_reserve_pct": 20,    # 자동 매수가 쓰지 않고 추가매수용으로 남겨 둘 현금
     "max_sector_pct": 60,      # 한 업종이 차지할 최대 비중
     "earnings_days": 3,        # 실적 발표 며칠 전부터 새로 사지 않을지
-    "max_buys_day": 15, "max_buy_day_pct": 90,  # 하루 매수 횟수와 금액(자산 대비) 상한
+    "max_buys_day": 15, "max_buy_day_pct": 90,  # 하루 매수 횟수와 금액(원금 대비) 상한
+    # 손절한 종목은 rebuy_days 동안 판 가격보다 rebuy_gain_pct% 넘게 올라야 같은 투자법으로 다시 산다 (검증 전 값)
+    "rebuy_days": 30, "rebuy_gain_pct": 5,
     "ai_calls_day": 40,        # 하루 AI 요청 상한. 0이면 AI를 쓰지 않는다 (OpenRouter 무료 한도는 하루 50회)
     "excluded": [],
     # 아래 비용은 가정값이다. 실제 운용 전에 본인 계좌의 값으로 바꿔야 한다.
@@ -30,9 +33,11 @@ DEFAULTS = {
 }
 RANGES = {"loss_limit": (1, 90), "buy_score": (1, 100), "sell_score": (0, 99), "max_symbol_pct": (1, 100),
           "cash_reserve_pct": (0, 90), "max_sector_pct": (10, 100), "earnings_days": (0, 30),
-          "max_buys_day": (1, 100), "max_buy_day_pct": (1, 100), "ai_calls_day": (0, 1000),
+          "max_buys_day": (1, 100), "max_buy_day_pct": (1, 100), "ai_calls_day": (0, 1000), "rebuy_days": (0, 365), "rebuy_gain_pct": (0, 100),
           "fee_pct_kr": (0, 5), "fee_pct_us": (0, 5), "sell_tax_pct_kr": (0, 5), "fx_spread_pct": (0, 5)}
 WON = D(1)
+WATCH_MAX, SHOWN = 30, 8  # 조회할 실제 기업 수, 기업마다 보여줄 공시 수
+FRESH, RETRY = 12 * 3600, 3600  # DART 자료를 다시 받는 간격(초)
 
 
 class UserError(Exception):
@@ -56,12 +61,14 @@ def positive(v, label):
 
 
 class Engine:
-    def __init__(self, store, source, ai=None):
+    def __init__(self, store, source, ai=None, dart=None):
         self.s, self.src, self.lock = store, source, threading.RLock()
         self.broker = VirtualBroker(store, source)
         self.rules, self.notifier = VirtualAnalyzer(), VirtualNotifier()
         self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
         self.ai_lock = threading.Lock()
+        self.dart, self.dart_lock = dart, threading.Lock()  # 실제 기업 조회. 모의 매매에는 쓰지 않는다
+        self.tick_at = None  # 자동 실행이 마지막으로 정상으로 돈 때
         self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
 
     # ---- 자료와 알림 ----
@@ -110,8 +117,9 @@ class Engine:
                     except SourceError:
                         return
                     done = {r["title"] for r in self.s.rows("SELECT title FROM news_ai")}
-                titles = list(dict.fromkeys(a["title"] for c in companies.values() for a in c["articles"]
-                                            if a["title"] not in done))[:BATCH]
+                    found = [a["title"] for c in companies.values() for a in c["articles"]]
+                    found += [a["title"] for w in self._watch() for a in w["data"].get("disclosures", [])[:SHOWN]]
+                titles = list(dict.fromkeys(x for x in found if x not in done))[:BATCH]
                 if not titles:
                     return
                 try:
@@ -154,6 +162,92 @@ class Engine:
         with self.lock:
             self.s.event("info", f"AI 연결을 확인했습니다 ({model})")
 
+    # ---- 실제 기업 조회 (DART) ----
+    def _watch(self):
+        return [{**w, "data": json.loads(w["data"] or "{}")} for w in self.s.rows("SELECT * FROM dart_watch ORDER BY name")]
+
+    def _find_corp(self, q):
+        with self.lock:
+            rows = self.s.rows("SELECT * FROM dart_corps WHERE stock=? OR replace(upper(name),' ','')=?", q, q)
+            near = self.s.rows("SELECT * FROM dart_corps WHERE instr(replace(upper(name),' ',''),?) ORDER BY length(name) LIMIT 5", q)
+        return rows, near
+
+    def add_real(self, query):
+        """종목코드나 회사 이름으로 실제 기업을 추가한다. 받는 동안 self.lock을 잡지 않는다."""
+        if not self.dart:
+            raise UserError("DART 인증키가 없습니다. .env 파일에 키를 넣고 프로그램을 다시 실행하세요")
+        q = "".join(str(query or "").split()).upper()[:50]
+        if not q:
+            raise UserError("종목코드나 회사 이름을 입력하세요")
+        rows, near = self._find_corp(q)
+        with self.lock:
+            old = time.time() - self.s.get("dart_corps_at", 0) > 86400
+        if not rows and old:
+            try:
+                corps = self.dart.corps()
+            except DartError as x:
+                raise UserError(str(x))
+            with self.lock:
+                with self.s.tx():
+                    self.s.db.execute("DELETE FROM dart_corps")
+                    self.s.db.executemany("INSERT OR REPLACE INTO dart_corps VALUES(?,?,?)", corps)
+                self.s.set("dart_corps_at", time.time())
+            rows, near = self._find_corp(q)
+        if len(rows) != 1:
+            hint = ", ".join(f"{x['name']}({x['stock']})" for x in rows or near)
+            raise UserError(f"종목코드로 다시 입력하세요: {hint}" if hint else "상장사 목록에서 찾지 못했습니다")
+        c = rows[0]
+        with self.lock:
+            if self.s.rows("SELECT 1 FROM dart_watch WHERE stock=?", c["stock"]):
+                raise UserError(f"{c['name']}은(는) 이미 있습니다")
+            if len(self.s.rows("SELECT 1 FROM dart_watch")) >= WATCH_MAX:
+                raise UserError(f"실제 기업은 {WATCH_MAX}개까지 볼 수 있습니다")
+            self.s.run("INSERT INTO dart_watch(stock,corp,name) VALUES(?,?,?)", c["stock"], c["corp"], c["name"])
+        self.refresh_dart(c["stock"])
+
+    def delete_real(self, stock):
+        with self.lock:
+            self.s.run("DELETE FROM dart_watch WHERE stock=?", str(stock))
+
+    def refresh_dart(self, stock=None):
+        """stock을 주면 그 기업을, 없으면 오래된 기업 하나를 새로 받는다. 실패하면 이전 자료를 남긴다."""
+        if not self.dart:
+            return
+        with self.dart_lock:
+            with self.lock:
+                at = time.time()
+                rows = [w for w in self.s.rows("SELECT * FROM dart_watch ORDER BY tried")
+                        if (w["stock"] == stock if stock else at - w["tried"] > (RETRY if w["error"] else FRESH))]
+                if not rows:
+                    return
+                w = rows[0]
+                self.s.run("UPDATE dart_watch SET tried=? WHERE stock=?", at, w["stock"])
+            try:
+                data = json.dumps(self.dart.report(w["corp"]), ensure_ascii=False)
+            except DartError as x:
+                with self.lock:
+                    self.s.run("UPDATE dart_watch SET error=? WHERE stock=?", str(x), w["stock"])
+                return
+            with self.lock:
+                self.s.run("UPDATE dart_watch SET ts=?,data=?,error=NULL WHERE stock=?", now(), data, w["stock"])
+
+    def real_companies(self, cards):
+        done = {r["title"]: json.loads(r["result"]) for r in self.s.rows("SELECT * FROM news_ai")} if self.ai else {}
+        out = []
+        for w in self._watch():
+            d, views = w["data"], []
+            for k, card in S.CARDS.items():
+                checks = S.score(k, d.get("metrics", {}), cards[k])["checks"]
+                known = [c for c in checks if c["ok"] is not None]
+                if known:
+                    views.append({"name": card["name"], "met": sum(c["ok"] for c in known), "known": len(known),
+                                  "total": len(checks), "checks": known})
+            out.append({"stock": w["stock"], "name": w["name"], "ts": w["ts"], "error": w["error"], "views": views,
+                        **{k: d.get(k) for k in ("basis", "currency", "years", "metrics")},
+                        "disclosures": [{**x, "tone": (done.get(x["title"]) or self.rules.analyze(x["title"]))["tone"]}
+                                        for x in d.get("disclosures", [])[:SHOWN]]})
+        return out
+
     def _read_news(self, companies):
         done = {r["title"]: r for r in self.s.rows("SELECT * FROM news_ai")} if self.ai else {}
         for c in companies.values():
@@ -178,28 +272,32 @@ class Engine:
             c = companies.get(a["symbol"])
             if (a["day"], a["kind"], a["symbol"], a["n"]) in seen or not c:
                 continue
-            sym, v, whole = a["symbol"], D(a["value"]), c["currency"] == "KRW"
-            pos = {k: p for k, p in self.s.positions().items() if k[1] == sym}
-            last = self.s.rows("SELECT COALESCE(MAX(id),0) n FROM trades")[0]["n"]
-            self.s.run("INSERT INTO actions(day,kind,symbol,n,value,whole,after_trade) VALUES(?,?,?,?,?,?,?)",
-                       a["day"], a["kind"], sym, a["n"], a["value"], int(whole), last)
-            if a["kind"] == "split":
-                self.broker.split(sym, v, whole)
-                for h in self.s.rows("SELECT * FROM manual_holdings WHERE symbol=?", sym):
-                    self.s.run("UPDATE manual_holdings SET qty=?,avg_price=? WHERE symbol=?",
-                               str(D(h["qty"]) * v), str(D(h["avg_price"]) / v), sym)
-                for d in self.s.rows("SELECT id,price FROM decisions WHERE symbol=?", sym):
-                    self.s.run("UPDATE decisions SET price=? WHERE id=?", str(D(d["price"]) / v), d["id"])
-                for (k, _), p in pos.items():  # 1주 미만으로 남은 조각은 현금으로 받는다
-                    exact = p["qty"] * v
-                    rest = exact - exact.quantize(D(1), ROUND_DOWN) if whole else D(0)
-                    if rest:
-                        self._income(k, c, rest * c["price"])
-                self.s.event("info", f"{c['name']} 액면분할을 반영했습니다 (1주 → {v:g}주)")
-            else:
-                for (k, _), p in pos.items():
-                    self._income(k, c, p["qty"] * v * D("0.846"))  # 배당세 15.4% 가정
-                self.s.event("info", f"{c['name']} 배당 (1주당 {v:g})을 반영했습니다")
+            with self.s.tx():  # 중간에 꺼지면 모두 되돌리고 다음에 다시 반영한다
+                self._apply_action(a, c)
+
+    def _apply_action(self, a, c):
+        sym, v, whole = a["symbol"], D(a["value"]), c["currency"] == "KRW"
+        pos = {k: p for k, p in self.s.positions().items() if k[1] == sym}
+        last = self.s.rows("SELECT COALESCE(MAX(id),0) n FROM trades")[0]["n"]
+        self.s.run("INSERT INTO actions(day,kind,symbol,n,value,whole,after_trade) VALUES(?,?,?,?,?,?,?)",
+                   a["day"], a["kind"], sym, a["n"], a["value"], int(whole), last)
+        if a["kind"] == "split":
+            self.broker.split(sym, v, whole)
+            for h in self.s.rows("SELECT * FROM manual_holdings WHERE symbol=?", sym):
+                self.s.run("UPDATE manual_holdings SET qty=?,avg_price=? WHERE symbol=?",
+                           str(D(h["qty"]) * v), str(D(h["avg_price"]) / v), sym)
+            for d in self.s.rows("SELECT id,price FROM decisions WHERE symbol=?", sym):
+                self.s.run("UPDATE decisions SET price=? WHERE id=?", str(D(d["price"]) / v), d["id"])
+            for (k, _), p in pos.items():  # 1주 미만으로 남은 조각은 현금으로 받는다
+                exact = p["qty"] * v
+                rest = exact - exact.quantize(D(1), ROUND_DOWN) if whole else D(0)
+                if rest:
+                    self._income(k, c, rest * c["price"])
+            self.s.event("info", f"{c['name']} 액면분할을 반영했습니다 (1주 → {v:g}주)")
+        else:
+            for (k, _), p in pos.items():
+                self._income(k, c, p["qty"] * v * D("0.846"))  # 배당세 15.4% 가정
+            self.s.event("info", f"{c['name']} 배당 (1주당 {v:g})을 반영했습니다")
 
     def _income(self, k, c, native):
         krw = native * (self.src.fx() if c["currency"] == "USD" else 1)
@@ -207,8 +305,9 @@ class Engine:
                    c["symbol"], str(krw.quantize(WON, ROUND_DOWN)))
 
     def failed(self, msg):
+        if (self.s.get("last_error") or {}).get("msg") != msg:  # 같은 오류로 기록을 채우지 않는다
+            self.s.event("alert", msg)
         self.s.set("last_error", {"ts": now(), "msg": msg})
-        self.s.event("alert", msg)
         self.notify("error-" + now()[:13], "매매 점검을 하지 못했습니다", msg)
 
     def heartbeat(self, at):
@@ -365,6 +464,11 @@ class Engine:
                 return self._absorb(o, c, got)
             except BrokerTimeout:
                 continue
+        return self._unknown(o, c)
+
+    def _unknown(self, o, c):
+        if o["status"] == "UNKNOWN":
+            return "UNKNOWN"
         self.s.run("UPDATE orders SET status='UNKNOWN' WHERE id=?", o["id"])
         self.s.event("alert", f"{c['name']} 주문 결과를 확인하지 못했습니다")
         self.notify(f"unknown-{o['client_id']}", "주문 결과를 확인하지 못했습니다",
@@ -384,7 +488,7 @@ class Engine:
                 cash = (dg * fx * (1 - spread) * (1 - fee - tax)).quantize(WON, ROUND_DOWN)
                 cost = dg * fx - cash
             reason = json.loads(o["reason"])
-            with self.s.db:  # 체결 기록과 주문 상태를 함께 저장한다
+            with self.s.tx():  # 체결 기록과 주문 상태를 함께 저장한다
                 self.s.db.execute(
                     "INSERT INTO trades(ts,day,client_id,strategy,symbol,side,qty,price,fx,cost_krw,cash_krw,reason)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -406,14 +510,32 @@ class Engine:
         return got["status"]
 
     def _sync_orders(self, companies):
+        """기다리는 주문을 확인한다. 긴급 정지 중에는 새로 보내지 않고 남은 수량을 취소한다."""
+        stopped = self.s.get("stopped", False)
         for o in self.open_orders():
             c = companies.get(o["symbol"])
             if not c:
                 continue
-            if o["broker_id"]:
-                self._absorb(o, c, self.broker.poll(o["broker_id"]))
-            elif datetime.now().astimezone() - datetime.fromisoformat(o["ts"]) < timedelta(minutes=9):
-                self._place(o, c)  # 토스의 중복 방지 번호는 10분만 유효해서 그 안에서만 다시 묻는다
+            try:
+                if o["broker_id"]:
+                    self._absorb(o, c, (self.broker.cancel if stopped else self.broker.poll)(o["broker_id"]))
+                    continue
+                got = self.broker.find(o["client_id"])  # 다시 보내기 전에 접수됐는지부터 묻는다
+                if got:
+                    self._absorb(o, c, got)
+                    if stopped:
+                        self._absorb(self.s.rows("SELECT * FROM orders WHERE id=?", o["id"])[0], c,
+                                     self.broker.cancel(got["id"]))
+                    continue
+            except BrokerTimeout:
+                self._unknown(o, c)
+                continue
+            fresh = datetime.now().astimezone() - datetime.fromisoformat(o["ts"]) < timedelta(minutes=9)
+            if fresh and not stopped and o["day"] == self.src.day():
+                self._place(o, c)  # 토스의 중복 방지 번호는 10분만 유효하다
+            else:
+                self.s.run("UPDATE orders SET status='CLOSED' WHERE id=?", o["id"])
+                self.s.event("warn", f"{c['name']} 주문이 접수되지 않아 닫았습니다")
 
     def cancel_buys(self, companies):
         for o in self.open_orders():
@@ -470,9 +592,8 @@ class Engine:
         with self.lock:
             cs = self._fresh()
             self._sync_orders(cs)
-            for o in self.open_orders():
-                if o["status"] == "UNKNOWN":
-                    self.s.run("UPDATE orders SET status='CLOSED' WHERE id=?", o["id"])
+            if any(o["status"] == "UNKNOWN" for o in self.open_orders()):
+                raise UserError("주문 결과를 아직 확인할 수 없어 기록을 맞추지 않았습니다. 잠시 뒤 다시 눌러 주세요")
             _, diff = self._direct()
             for sym, q in diff.items():
                 lack, c = -q, cs.get(sym)
@@ -543,7 +664,9 @@ class Engine:
             if self.reconcile(companies):
                 self.snapshot(companies)
                 return "mismatch"
-            self.s.run("UPDATE proposals SET status='expired' WHERE status='pending' AND kind IN('buy','sell')")
+            for p in self.s.rows("SELECT id,symbol FROM proposals WHERE status='pending' AND kind IN('buy','sell')"):
+                if p["symbol"] not in companies or companies[p["symbol"]]["market"] in markets:  # 다른 시장의 제안은 둔다
+                    self.s.run("UPDATE proposals SET status='expired' WHERE id=?", p["id"])
 
             for (k, sym), p in self.s.positions().items():
                 c = companies.get(sym)
@@ -561,7 +684,7 @@ class Engine:
                     why = f"투자법 점수가 {r['score']}점으로 매도 기준 {conf['sell_score']}점 아래"
                 else:
                     continue
-                reason = self._reason(k, r, why)
+                reason = {**self._reason(k, r, why), "exit": "stop" if stop and drop >= stop else "score"}
                 if auto:
                     self.sell(k, c, reason, f"{day}-{k}-{sym}-S")
                 else:
@@ -583,11 +706,26 @@ class Engine:
                 self.s.event("alert", f"백업하지 못했습니다 ({type(x).__name__})")
             return "ok"
 
+    def _not_yet(self, companies, conf, day):
+        """아직 다시 사지 않을 (투자법, 종목). 점수 때문에 판 것은 당일만, 손절하거나 직접 판 것은 회복할 때까지 막는다."""
+        since = (date.fromisoformat(day) - timedelta(days=conf["rebuy_days"])).isoformat()
+        last = {(t["strategy"], t["symbol"]): t for t in self.s.rows(
+            "SELECT * FROM trades WHERE side='SELL' AND day>=? ORDER BY id", since)}
+        out = set()
+        for key, t in last.items():
+            c = companies.get(key[1])
+            price = D(t["price"])
+            for a in self.s.rows("SELECT value FROM actions WHERE kind='split' AND symbol=? AND after_trade>=?", key[1], t["id"]):
+                price /= D(a["value"])  # 판 뒤에 분할됐으면 판 가격도 같은 기준으로 맞춘다
+            back = price * (1 + D(str(conf["rebuy_gain_pct"])) / 100)
+            if t["day"] == day or not c or (json.loads(t["reason"]).get("exit") != "score" and c["price"] < back):
+                out.add(key)
+        return out
+
     def _buy_round(self, companies, conf, day, auto, markets):
         cands = self.candidates(companies)
         weights, equity = self.weights(cands), self.equity(companies)
-        sold = {(t["strategy"], t["symbol"]) for t in
-                self.s.rows("SELECT strategy,symbol FROM trades WHERE day=? AND side='SELL'", day)}
+        blocked = self._not_yet(companies, conf, day)
         cap = equity * D(str(conf["max_symbol_pct"])) / 100
         reserve = equity * D(str(conf["cash_reserve_pct"])) / 100
         sector_cap = equity * D(str(conf["max_sector_pct"])) / 100
@@ -597,7 +735,7 @@ class Engine:
         for x in cands:
             k, sym = x["strategy"], x["symbol"]
             pos = self.s.positions()
-            if not x["pass"] or k not in weights or sym in conf["excluded"] or (k, sym) in pos or (k, sym) in sold \
+            if not x["pass"] or k not in weights or sym in conf["excluded"] or (k, sym) in pos or (k, sym) in blocked \
                     or (k, sym) in busy or x["market"] not in markets:
                 continue
             c = companies[sym]
@@ -642,11 +780,12 @@ class Engine:
         self.s.event("alert", f"원금 대비 손실이 {loss:.1f}%입니다. 신규 매수를 멈췄습니다")
         self.notify(f"loss-{self.src.day()}", f"손실이 {loss:.1f}%입니다", "새 매수를 멈췄습니다. 종목별로 어떻게 할지 정해 주세요.")
         self.cancel_buys(companies)
-        self.s.run("UPDATE proposals SET status='expired' WHERE status='pending'")
+        self.s.run("UPDATE proposals SET status='expired' WHERE status='pending' AND kind<>'sell'")
+        selling = {(p["strategy"], p["symbol"]) for p in self.s.rows("SELECT * FROM proposals WHERE status='pending'")}
         market = [(c["price"] / D(str(c["high52"])) - 1) * 100 for c in companies.values() if c.get("high52")]
         for (k, sym), p in self.s.positions().items():
             c = companies.get(sym)
-            if not c or self.value(p["qty"], c) >= p["cost_krw"]:
+            if not c or self.value(p["qty"], c) >= p["cost_krw"] or (k, sym) in selling:
                 continue
             ev = evaluate(c, cards, conf["buy_score"], conf["sell_score"], p["reason"])
             val = self.value(p["qty"], c)
@@ -732,8 +871,11 @@ class Engine:
     def set_stop(self, on):
         with self.lock:
             self.s.set("stopped", bool(on))
-            if on and self._seen:
-                self.cancel_buys(self._seen)
+            if on:
+                try:
+                    self._sync_orders(self._seen or self.companies())
+                except SourceError:
+                    pass  # 시세가 없어도 정지는 유지된다. 남은 주문은 연결된 뒤 취소한다
             self.s.event("alert" if on else "info", "긴급 정지했습니다" if on else "긴급 정지를 풀었습니다")
 
     def save_holding(self, symbol, qty, avg_price):
@@ -843,6 +985,7 @@ class Engine:
                 "stopped": self.s.get("stopped", False), "halted": self.s.get("halted", False),
                 "settings": conf,
                 "offline": offline, "autorun": self.s.get("autorun", "off"),
+                "stalled": self.tick_at is not None and time.monotonic() - self.tick_at > 180,
                 "last_ok": self.s.get("last_ok"), "last_error": self.s.get("last_error"),
                 "next_runs": {scheduler.NAMES[m]: scheduler.next_run(m, at, last, self.src.closed) for m in ("KR", "US")},
                 "mismatch": [cs[s]["name"] if s in cs else s for s in self.s.get("mismatch") or []],
@@ -857,8 +1000,9 @@ class Engine:
                             if (x := report.build(self.s, days, names))],
                 "decisions": report.review(self.s, cs, today),
                 "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
-                "connections": [["시세·재무·공시", self.src.name], ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
+                "connections": [["시세·재무·공시", self.src.name], ["실제 기업 조회", "DART" if self.dart else "연결 안 함"], ["뉴스 분석", "OpenRouter 무료 모델" if self.ai else self.rules.name],
                                 ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
+                "dart": {"on": bool(self.dart), "items": self.real_companies(cards)},
                 "ai": {"on": bool(self.ai), "models": self.ai.models if self.ai else [], "calls": self.ai_calls()[1],
                        "error": self.s.get("ai_error") if self.ai else None,
                        "read": [sum(n["by"] != self.rules.name for c in cs.values() for n in c["news"]),
@@ -873,6 +1017,7 @@ class Engine:
                 "candidates": [x for x in cands if x["pass"]], "program": program, "manual": manual,
                 "proposals": [{**p, "body": json.loads(p["body"]), "strategy": S.CARDS[p["strategy"]]["name"]}
                               for p in self.s.rows("SELECT * FROM proposals WHERE status='pending' ORDER BY id")],
-                "events": self.s.rows("SELECT * FROM events ORDER BY id DESC LIMIT 60"),
-                "history": self.s.rows("SELECT * FROM equity ORDER BY day"),
+                "trades": self.s.rows("SELECT ts,msg FROM events WHERE level='trade' ORDER BY id DESC LIMIT 60"),
+                "events": self.s.rows("SELECT ts,msg FROM events WHERE level<>'trade' ORDER BY id DESC LIMIT 60"),
+                "history": report.curve(self.s),
             }

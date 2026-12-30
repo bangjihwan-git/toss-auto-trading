@@ -1,7 +1,7 @@
 """SQLite 저장소. 현금과 보유 수량은 따로 저장하지 않고 입금·체결·분할·배당 기록에서 계산한다."""
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal as D
 from pathlib import Path
@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts TEXT, level TEXT, msg TEXT);
 CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, ts TEXT, key TEXT UNIQUE, title TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS news_ai(title TEXT PRIMARY KEY, ts TEXT, model TEXT, result TEXT);
+CREATE TABLE IF NOT EXISTS dart_corps(stock TEXT PRIMARY KEY, corp TEXT, name TEXT);
+CREATE TABLE IF NOT EXISTS dart_watch(stock TEXT PRIMARY KEY, corp TEXT, name TEXT, tried REAL DEFAULT 0, ts TEXT, data TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS equity(day TEXT PRIMARY KEY, equity TEXT, principal TEXT);
 CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY, kr REAL, us REAL, strategies TEXT);
 """
@@ -40,7 +42,7 @@ def now():
 
 class Store:
     def __init__(self, path):
-        self.path = str(path)
+        self.path, self._tx = str(path), False
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -52,8 +54,23 @@ class Store:
         return [dict(r) for r in self.db.execute(sql, args)]
 
     def run(self, sql, *args):
+        if self._tx:
+            return self.db.execute(sql, args).lastrowid
         with self.db:
             return self.db.execute(sql, args).lastrowid
+
+    @contextmanager
+    def tx(self):
+        """안에서 한 기록을 모두 남기거나 모두 되돌린다. 엔진 잠금을 잡고 쓴다."""
+        if self._tx:
+            yield
+            return
+        self._tx = True
+        try:
+            with self.db:
+                yield
+        finally:
+            self._tx = False
 
     def get(self, key, default=None):
         r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -119,6 +136,7 @@ class Store:
         target = folder / f"{stem}-{datetime.now():%Y%m%d}.db"
         if not target.exists():
             tmp = target.with_suffix(".tmp")
+            tmp.unlink(missing_ok=True)  # 지난번에 쓰다 만 파일
             with closing(sqlite3.connect(tmp)) as out:
                 self.db.backup(out)
             tmp.replace(target)

@@ -195,6 +195,13 @@ CREATE TABLE IF NOT EXISTS vb_hold(symbol TEXT PRIMARY KEY, qty TEXT, cost TEXT)
             raise BrokerTimeout  # 접수는 됐지만 응답이 사라진 상황
         return self._row(oid)
 
+    def find(self, client_id):
+        """이 번호로 접수된 주문. 없으면 None. 실제 연결에서는 주문 목록 조회로 바꾼다."""
+        if self.scenario() == "lost":
+            raise BrokerTimeout
+        r = self.s.rows("SELECT id FROM vb_orders WHERE client_id=?", client_id)
+        return self._row(r[0]["id"]) if r else None
+
     def _fill(self, oid, part):
         r = self.s.rows("SELECT * FROM vb_orders WHERE id=?", oid)[0]
         c = self.src.companies()[r["symbol"]]
