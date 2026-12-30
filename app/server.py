@@ -9,20 +9,54 @@ WEB = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
 
 def make(engine, port, allow_host=None):
-    def next_day(b):
-        with engine.lock:
-            engine.src.advance()
-            engine.run_cycle()
+    def locked(fn):
+        def run(b):
+            with engine.lock:
+                return fn(b)
+        return run
 
-    def shock(b):
-        with engine.lock:
+    def next_day(b):
+        engine.src.advance()
+        engine.run_cycle()
+
+    def held():
+        pos = engine.s.positions()
+        if not pos:
+            raise UserError("프로그램이 산 종목이 있어야 시험할 수 있습니다")
+        return next(iter(pos))[1], next(iter(pos.values()))
+
+    def test(b):
+        """가상 상황 시험. 실제 연결을 붙이면 이 기능은 뺀다."""
+        kind = b.get("kind")
+        if kind == "shock":
             engine.src.shock(20)
             engine.run_cycle()
+        elif kind == "split":
+            engine.src.add_action("split", held()[0], 5)
+        elif kind == "dividend":
+            sym = held()[0]
+            engine.src.add_action("dividend", sym, "0.5" if sym.startswith("US") else "100")
+        elif kind == "outage":
+            engine.src.outage(b.get("on") is True)
+            engine.run_cycle()
+        elif kind == "outside":
+            sym, p = held()
+            direct = engine.broker.holdings()[sym]["qty"] - sum(
+                (x["qty"] for (_, s), x in engine.s.positions().items() if s == sym), 0)
+            engine.broker.sell_outside(sym, direct + p["qty"])
+            engine.run_cycle()
+        elif kind == "fill" and b.get("value") in ("normal", "partial", "reject", "timeout", "lost"):
+            engine.s.set("v_fill", b["value"])
+        else:
+            raise UserError("알 수 없는 시험입니다")
 
     actions = {
         "deposit": lambda b: engine.deposit(b.get("amount")),
         "run": lambda b: engine.run_cycle(),
-        "next-day": next_day, "shock": shock,
+        "next-day": locked(next_day), "test": locked(test),
+        "autorun": lambda b: engine.set_autorun(b.get("mode")),
+        "import": lambda b: engine.import_holdings(),
+        "accept-broker": lambda b: engine.accept_broker(),
         "stop": lambda b: engine.set_stop(b.get("on") is not False),
         "resume": lambda b: engine.resume(),
         "decide": lambda b: engine.decide(b.get("id"), b.get("choice")),
@@ -84,7 +118,8 @@ def make(engine, port, allow_host=None):
             except UserError as e:
                 self.reply(400, {"error": str(e)})
             except Exception as e:
-                engine.s.event("alert", f"내부 오류: {type(e).__name__}")
+                with engine.lock:
+                    engine.s.event("alert", f"내부 오류: {type(e).__name__}")
                 self.log_error("%r", e)
                 self.reply(500, {"error": "내부 오류가 발생했습니다. 기록을 확인하세요"})
 

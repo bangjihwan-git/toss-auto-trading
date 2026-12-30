@@ -1,12 +1,15 @@
-"""가상 매매 엔진. 이 버전에는 실제 주문을 보내는 코드가 없다."""
+"""모의 매매 엔진. 실제 주문을 보내는 코드는 없다."""
 import json
 import sqlite3
 import threading
+from datetime import date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal as D
 
+from . import report, scheduler
 from . import strategies as S
 from .evaluate import MIN_COVERAGE, evaluate
 from .store import now
+from .virtual import BrokerTimeout, SourceError, VirtualAnalyzer, VirtualBroker, VirtualNotifier
 
 DEFAULTS = {
     "mode": "auto",            # auto: 알아서 매매, approve: 승인 후 매매
@@ -15,12 +18,17 @@ DEFAULTS = {
     "buy_score": 75, "sell_score": 40,
     "max_symbol_pct": 30,      # 한 종목이 전체 자산에서 차지할 최대 비중
     "cash_reserve_pct": 20,    # 자동 매수가 쓰지 않고 추가매수용으로 남겨 둘 현금
+    "max_sector_pct": 60,      # 한 업종이 차지할 최대 비중
+    "earnings_days": 3,        # 실적 발표 며칠 전부터 새로 사지 않을지
+    "max_buys_day": 15, "max_buy_day_pct": 90,  # 하루 매수 횟수와 금액(자산 대비) 상한
+    "ai_budget_month": 3000,   # 뉴스 분석 월 비용 한도(원)
     "excluded": [],
     # 아래 비용은 가정값이다. 실제 운용 전에 본인 계좌의 값으로 바꿔야 한다.
     "fee_pct_kr": 0.015, "fee_pct_us": 0.1, "sell_tax_pct_kr": 0.2, "fx_spread_pct": 0.1,
 }
 RANGES = {"loss_limit": (1, 90), "buy_score": (1, 100), "sell_score": (0, 99), "max_symbol_pct": (1, 100),
-          "cash_reserve_pct": (0, 90),
+          "cash_reserve_pct": (0, 90), "max_sector_pct": (10, 100), "earnings_days": (0, 30),
+          "max_buys_day": (1, 100), "max_buy_day_pct": (1, 100), "ai_budget_month": (0, 1000000),
           "fee_pct_kr": (0, 5), "fee_pct_us": (0, 5), "sell_tax_pct_kr": (0, 5), "fx_spread_pct": (0, 5)}
 WON = D(1)
 
@@ -48,6 +56,108 @@ def positive(v, label):
 class Engine:
     def __init__(self, store, source):
         self.s, self.src, self.lock = store, source, threading.RLock()
+        self.broker = VirtualBroker(store, source)
+        self.ai, self.notifier = VirtualAnalyzer(), VirtualNotifier()
+        self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
+
+    # ---- 자료와 알림 ----
+    def notify(self, key, title, body):
+        """같은 key의 알림은 한 번만 보낸다."""
+        try:
+            self.s.run("INSERT INTO notices(ts,key,title,body) VALUES(?,?,?,?)", now(), key, title, body)
+        except sqlite3.IntegrityError:
+            return
+        self.notifier.send(title, body)
+
+    def ai_used(self):
+        month = now()[:7]
+        return sum((D(r["cost"]) for r in self.s.rows("SELECT cost FROM analysis WHERE month=?", month)), D(0))
+
+    def _read_news(self, companies):
+        budget, used = D(str(self.settings()[0]["ai_budget_month"])), self.ai_used()
+        done = {r["article"]: json.loads(r["result"]) for r in self.s.rows("SELECT * FROM analysis")}
+        for c in companies.values():
+            news, skipped = [], 0
+            for a in c.pop("articles"):
+                if a["id"] not in done:
+                    if used + self.ai.cost > budget:
+                        skipped += 1
+                        continue
+                    done[a["id"]] = self.ai.analyze(a["title"])
+                    used += self.ai.cost
+                    self.s.run("INSERT INTO analysis VALUES(?,?,?,?)", a["id"], now()[:7], str(self.ai.cost),
+                               json.dumps(done[a["id"]], ensure_ascii=False))
+                news.append({**a, **done[a["id"]]})
+            # 한도 때문에 못 읽은 기사가 있으면 뉴스가 없는 것이 아니라 모르는 것으로 둔다
+            c["news"] = None if skipped else news
+            if skipped:
+                self.notify("ai-budget-" + now()[:7], "이번 달 뉴스 분석 한도를 다 썼습니다",
+                            "일부 기업은 뉴스 없이 재무만으로 평가합니다.")
+
+    def companies(self):
+        cs = self.src.companies()
+        self._read_news(cs)
+        self._apply_actions(cs)
+        self._seen = cs
+        return cs
+
+    def _apply_actions(self, companies):
+        """액면분할과 배당을 장부에 한 번만 반영한다."""
+        rows = self.src.actions()
+        seen = {(a["day"], a["kind"], a["symbol"], a["n"]) for a in self.s.rows("SELECT * FROM actions")}
+        for a in rows:
+            c = companies.get(a["symbol"])
+            if (a["day"], a["kind"], a["symbol"], a["n"]) in seen or not c:
+                continue
+            sym, v, whole = a["symbol"], D(a["value"]), c["currency"] == "KRW"
+            pos = {k: p for k, p in self.s.positions().items() if k[1] == sym}
+            last = self.s.rows("SELECT COALESCE(MAX(id),0) n FROM trades")[0]["n"]
+            self.s.run("INSERT INTO actions(day,kind,symbol,n,value,whole,after_trade) VALUES(?,?,?,?,?,?,?)",
+                       a["day"], a["kind"], sym, a["n"], a["value"], int(whole), last)
+            if a["kind"] == "split":
+                self.broker.split(sym, v, whole)
+                for h in self.s.rows("SELECT * FROM manual_holdings WHERE symbol=?", sym):
+                    self.s.run("UPDATE manual_holdings SET qty=?,avg_price=? WHERE symbol=?",
+                               str(D(h["qty"]) * v), str(D(h["avg_price"]) / v), sym)
+                for d in self.s.rows("SELECT id,price FROM decisions WHERE symbol=?", sym):
+                    self.s.run("UPDATE decisions SET price=? WHERE id=?", str(D(d["price"]) / v), d["id"])
+                for (k, _), p in pos.items():  # 1주 미만으로 남은 조각은 현금으로 받는다
+                    exact = p["qty"] * v
+                    rest = exact - exact.quantize(D(1), ROUND_DOWN) if whole else D(0)
+                    if rest:
+                        self._income(k, c, rest * c["price"])
+                self.s.event("info", f"{c['name']} 액면분할을 반영했습니다 (1주 → {v:g}주)")
+            else:
+                for (k, _), p in pos.items():
+                    self._income(k, c, p["qty"] * v * D("0.846"))  # 배당세 15.4% 가정
+                self.s.event("info", f"{c['name']} 배당 (1주당 {v:g})을 반영했습니다")
+
+    def _income(self, k, c, native):
+        krw = native * (self.src.fx() if c["currency"] == "USD" else 1)
+        self.s.run("INSERT INTO income(day,strategy,symbol,cash_krw) VALUES(?,?,?,?)", self.src.day(), k,
+                   c["symbol"], str(krw.quantize(WON, ROUND_DOWN)))
+
+    def failed(self, msg):
+        self.s.set("last_error", {"ts": now(), "msg": msg})
+        self.s.event("alert", msg)
+        self.notify("error-" + now()[:13], "매매 점검을 하지 못했습니다", msg)
+
+    def heartbeat(self, at):
+        last = self.s.get("beat")
+        if last and self.s.get("autorun", "off") != "off":
+            gap = at - datetime.fromisoformat(last)
+            if gap > timedelta(minutes=10):
+                self.notify("gap-" + last, "프로그램이 멈췄다가 다시 시작했습니다",
+                            f"약 {gap.total_seconds() / 3600:.1f}시간 동안 매매 점검이 없었습니다.")
+        self.s.set("beat", at.isoformat())
+
+    def set_autorun(self, mode):
+        if mode not in ("off", "demo", "schedule"):
+            raise UserError("알 수 없는 자동 실행 방식입니다")
+        with self.lock:
+            self.s.set("autorun", mode)
+            self.s.event("info", {"off": "자동 실행을 껐습니다", "demo": "빠른 체험을 켰습니다",
+                                  "schedule": "장 시간 자동 실행을 켰습니다"}[mode])
 
     # ---- 설정 ----
     def settings(self):
@@ -102,20 +212,7 @@ class Engine:
         base = self.s.principal()
         return (base - equity) / base * 100 if base else D(0)
 
-    # ---- 가상 체결 ----
-    def _record(self, cid, strategy, c, side, qty, cost, cash, reason):
-        try:
-            self.s.run("INSERT INTO trades(ts,day,client_id,strategy,symbol,side,qty,price,fx,cost_krw,cash_krw,reason)"
-                       " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", now(), self.src.day(), cid, strategy, c["symbol"], side,
-                       str(qty), str(c["price"]), str(self.src.fx()), str(cost), str(cash),
-                       json.dumps(reason, ensure_ascii=False))
-        except sqlite3.IntegrityError:
-            self.s.event("warn", f"중복 주문을 막았습니다: {cid}")
-            return False
-        self.s.event("trade", f"[가상] {c['name']} {'매수' if side == 'BUY' else '매도'} {qty}주 · "
-                              f"{S.CARDS[strategy]['name']} · {reason['summary']}")
-        return True
-
+    # ---- 모의 주문 ----
     def _rates(self, c):
         conf, _ = self.settings()
         us = c["currency"] == "USD"
@@ -124,44 +221,221 @@ class Engine:
         tax = D(0) if us else D(str(conf["sell_tax_pct_kr"])) / 100
         return fee, spread, tax
 
+    def open_orders(self):
+        return self.s.rows("SELECT * FROM orders WHERE status IN('NEW','PENDING','PARTIAL_FILLED','UNKNOWN') ORDER BY id")
+
+    def free_cash(self):
+        """아직 체결되지 않은 매수 주문에 묶인 돈을 뺀 현금."""
+        locked = D(0)
+        for o in self.open_orders():
+            if o["side"] == "BUY":
+                spent = -sum((D(t["cash_krw"]) for t in self.s.rows(
+                    "SELECT cash_krw FROM trades WHERE client_id LIKE ? ESCAPE '!'",
+                    o["client_id"].replace("_", "!_") + "#%")), D(0))
+                locked += max(D(0), D(o["limit_krw"]) - spent)
+        return max(D(0), self.s.cash() - locked)
+
+    def _today_room(self):
+        """오늘 더 살 수 있는 금액. 횟수를 다 썼으면 0."""
+        conf, _ = self.settings()
+        rows = self.s.rows("SELECT limit_krw FROM orders WHERE day=? AND side='BUY' AND status<>'REJECTED'", self.src.day())
+        if len(rows) >= conf["max_buys_day"]:
+            return D(0)
+        base = max(self.s.principal(), D(0)) * D(str(conf["max_buy_day_pct"])) / 100
+        return max(D(0), base - sum((D(r["limit_krw"]) for r in rows), D(0)))
+
     def plan_buy(self, c, amount):
-        """amount원 이하로 살 수 있는 수량과 실제 지출. 국내는 1주 단위, 미국은 달러 금액 주문이다."""
+        """amount원 이하로 살 수 있는 (수량, 실제 지출, 비용, 달러 주문액). 국내는 1주 단위, 미국은 달러 금액 주문이다."""
+        none = D(0), D(0), D(0), None
         fee, spread, _ = self._rates(c)
-        amount = min(amount, self.s.cash())
+        amount = min(amount, self.free_cash(), self._today_room())
         if amount <= 0:
-            return D(0), D(0), D(0)
+            return none
+        usd = None
         if c["currency"] == "USD":
             rate = self.src.fx() * (1 + spread)
             usd = (amount / (rate * (1 + fee))).quantize(D("0.01"), ROUND_DOWN)
             if usd < 1:  # 1달러 미만 주문은 하지 않는다 (보수적으로 둔 값)
-                return D(0), D(0), D(0)
+                return none
             qty = (usd / c["price"]).quantize(D("0.000001"), ROUND_DOWN)
             spent = (usd * (1 + fee) * rate).quantize(WON, ROUND_DOWN)
         else:
             qty = (amount / (c["price"] * (1 + fee))).quantize(D(1), ROUND_DOWN)
             spent = (qty * c["price"] * (1 + fee)).quantize(WON, ROUND_DOWN)
         if qty <= 0:
-            return D(0), D(0), D(0)
-        return qty, spent, max(D(0), spent - self.value(qty, c))
+            return none
+        return qty, spent, max(D(0), spent - self.value(qty, c)), usd
 
     def buy(self, strategy, c, amount, reason, cid):
-        qty, spent, cost = self.plan_buy(c, amount)
-        return bool(qty) and self._record(cid, strategy, c, "BUY", qty, cost, -spent, reason)
+        qty, spent, _, usd = self.plan_buy(c, amount)
+        return bool(qty) and self._order(cid, strategy, c, "BUY", qty, usd, spent, reason)
 
     def sell(self, strategy, c, reason, cid):
         p = self.s.positions().get((strategy, c["symbol"]))
-        if not p:
+        if not p or any(o["strategy"] == strategy and o["symbol"] == c["symbol"] for o in self.open_orders()):
             return False
-        fee, spread, tax = self._rates(c)
-        gross = self.value(p["qty"], c)
-        got = (gross * (1 - spread) * (1 - fee - tax)).quantize(WON, ROUND_DOWN)
-        return self._record(cid, strategy, c, "SELL", p["qty"], gross - got, got, reason)
+        return self._order(cid, strategy, c, "SELL", p["qty"], None, D(0), reason)
+
+    def _order(self, cid, strategy, c, side, qty, usd, limit, reason):
+        # 보내기 전에 먼저 기록한다. 중간에 꺼져도 어떤 주문을 냈는지 알 수 있다
+        try:
+            self.s.run("INSERT INTO orders(ts,day,client_id,strategy,symbol,side,qty,amount,limit_krw,status,reason)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,'NEW',?)", now(), self.src.day(), cid, strategy, c["symbol"], side,
+                       str(qty), str(usd) if usd else None, str(limit), json.dumps(reason, ensure_ascii=False))
+        except sqlite3.IntegrityError:
+            self.s.event("warn", f"중복 주문을 막았습니다: {cid}")
+            return False
+        o = self.s.rows("SELECT * FROM orders WHERE client_id=?", cid)[0]
+        return self._place(o, c) != "REJECTED"
+
+    def _place(self, o, c):
+        for _ in range(2):  # 응답이 없으면 같은 번호로 한 번 더 물어본다. 같은 번호라 두 번 사지 않는다
+            try:
+                got = self.broker.place(o["client_id"], o["symbol"], o["side"],
+                                        None if o["amount"] else D(o["qty"]), D(o["amount"]) if o["amount"] else None)
+                return self._absorb(o, c, got)
+            except BrokerTimeout:
+                continue
+        self.s.run("UPDATE orders SET status='UNKNOWN' WHERE id=?", o["id"])
+        self.s.event("alert", f"{c['name']} 주문 결과를 확인하지 못했습니다")
+        self.notify(f"unknown-{o['client_id']}", "주문 결과를 확인하지 못했습니다",
+                    f"{c['name']} 주문이 들어갔는지 확인될 때까지 새 매매를 멈춥니다.")
+        return "UNKNOWN"
+
+    def _absorb(self, o, c, got):
+        """주문에서 새로 체결된 만큼만 장부에 옮긴다."""
+        dq, dg = got["filled"] - D(o["filled"]), got["gross"] - D(o["gross"])
+        if dq > 0:
+            fee, spread, tax = self._rates(c)
+            fx = self.src.fx() if c["currency"] == "USD" else D(1)
+            if o["side"] == "BUY":
+                cash = -(dg * (1 + fee) * fx * (1 + spread)).quantize(WON, ROUND_DOWN)
+                cost = max(D(0), -cash - dq * dg / dq * fx)
+            else:
+                cash = (dg * fx * (1 - spread) * (1 - fee - tax)).quantize(WON, ROUND_DOWN)
+                cost = dg * fx - cash
+            reason = json.loads(o["reason"])
+            with self.s.db:  # 체결 기록과 주문 상태를 함께 저장한다
+                self.s.db.execute(
+                    "INSERT INTO trades(ts,day,client_id,strategy,symbol,side,qty,price,fx,cost_krw,cash_krw,reason)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (now(), self.src.day(), f"{o['client_id']}#{got['filled']}", o["strategy"], o["symbol"], o["side"],
+                     str(dq), str(dg / dq), str(fx), str(cost), str(cash), o["reason"]))
+                self.s.db.execute("UPDATE orders SET broker_id=?,filled=?,gross=?,status=? WHERE id=?",
+                                  (got["id"], str(got["filled"]), str(got["gross"]), got["status"], o["id"]))
+            self.s.event("trade", f"[모의] {c['name']} {'매수' if o['side'] == 'BUY' else '매도'} {dq.normalize():f}주 · "
+                                  f"{S.CARDS[o['strategy']]['name']} · {reason['summary']}")
+        else:
+            self.s.run("UPDATE orders SET broker_id=?,status=? WHERE id=?", got["id"], got["status"], o["id"])
+        if got["status"] == "REJECTED":
+            self.s.event("alert", f"{c['name']} 주문이 거절됐습니다")
+            self.notify(f"reject-{o['client_id']}", "주문이 거절됐습니다", f"{c['name']} 주문을 확인해 주세요.")
+        elif got["status"] == "PARTIAL_FILLED":
+            self.s.event("warn", f"{c['name']} 주문이 일부만 체결됐습니다. 남은 수량은 다음 점검에서 확인합니다")
+        elif got["status"] == "CANCELED":
+            self.s.event("info", f"{c['name']} 주문의 남은 수량이 취소됐습니다")
+        return got["status"]
+
+    def _sync_orders(self, companies):
+        for o in self.open_orders():
+            c = companies.get(o["symbol"])
+            if not c:
+                continue
+            if o["broker_id"]:
+                self._absorb(o, c, self.broker.poll(o["broker_id"]))
+            elif datetime.now().astimezone() - datetime.fromisoformat(o["ts"]) < timedelta(minutes=9):
+                self._place(o, c)  # 토스의 중복 방지 번호는 10분만 유효해서 그 안에서만 다시 묻는다
+
+    def cancel_buys(self, companies):
+        for o in self.open_orders():
+            if o["side"] == "BUY" and o["broker_id"] and o["symbol"] in companies:
+                self._absorb(o, companies[o["symbol"]], self.broker.cancel(o["broker_id"]))
+
+    # ---- 잔고 대조 ----
+    def _direct(self):
+        """계좌 잔고에서 프로그램 몫을 뺀 수량. 음수면 기록과 실제가 다르다."""
+        mine = {}
+        for (_, sym), p in self.s.positions().items():
+            mine[sym] = mine.get(sym, D(0)) + p["qty"]
+        held = self.broker.holdings()
+        return held, {s: held.get(s, {"qty": D(0)})["qty"] - mine.get(s, D(0)) for s in {*held, *mine}}
+
+    def reconcile(self, companies):
+        held, diff = self._direct()
+        short = sorted(s for s, q in diff.items() if q < 0)
+        unknown = [o["symbol"] for o in self.open_orders() if o["status"] == "UNKNOWN"]
+        bad = sorted({*short, *unknown})
+        if bad and self.s.get("mismatch") != bad:
+            names = ", ".join(companies[s]["name"] if s in companies else s for s in bad)
+            self.s.event("alert", f"계좌 잔고와 기록이 다릅니다: {names}")
+            self.notify(f"mismatch-{self.src.day()}-{','.join(bad)}", "계좌 잔고와 기록이 다릅니다",
+                        f"{names}: 확인할 때까지 매매를 멈춥니다.")
+        self.s.set("mismatch", bad)
+        if self.s.get("import_on", False):
+            old = {h["symbol"]: h for h in self.s.rows("SELECT * FROM manual_holdings")}
+            for sym, q in diff.items():
+                h = old.get(sym)
+                if q <= 0:
+                    if h and h["source"] == "toss":
+                        self.s.run("DELETE FROM manual_holdings WHERE symbol=?", sym)
+                elif not h or h["source"] != "toss" or D(h["qty"]) != q:
+                    avg = self._direct_avg(sym, held[sym], q) if not h or h["source"] != "toss" else D(h["avg_price"])
+                    self.s.run("INSERT OR REPLACE INTO manual_holdings(symbol,qty,avg_price,source) VALUES(?,?,?,'toss')",
+                               sym, str(q), str(avg))
+        return bad
+
+    def _direct_avg(self, sym, h, q):
+        """합쳐진 평균 단가에서 프로그램 몫을 빼서 구한 추정치."""
+        cost = sum((p["cost_native"] for (_, s), p in self.s.positions().items() if s == sym), D(0))
+        rest = h["avg"] * h["qty"] - cost
+        return (rest / q if rest > 0 else h["avg"]).quantize(D("0.0001"))
+
+    def import_holdings(self):
+        with self.lock:
+            self.s.set("import_on", True)
+            self.reconcile(self._fresh())
+            self.s.event("info", "가상 토스 계좌의 보유 종목을 불러왔습니다")
+
+    def accept_broker(self):
+        """계좌 잔고를 맞는 것으로 보고 부족한 만큼 현재가로 판 것으로 기록한다."""
+        with self.lock:
+            cs = self._fresh()
+            self._sync_orders(cs)
+            for o in self.open_orders():
+                if o["status"] == "UNKNOWN":
+                    self.s.run("UPDATE orders SET status='CLOSED' WHERE id=?", o["id"])
+            _, diff = self._direct()
+            for sym, q in diff.items():
+                lack, c = -q, cs.get(sym)
+                if lack <= 0 or not c:
+                    continue
+                fee, spread, tax = self._rates(c)
+                for (k, s), p in self.s.positions().items():
+                    n = min(lack, p["qty"]) if s == sym else D(0)
+                    if n <= 0:
+                        continue
+                    gross = self.value(n, c)
+                    cash = (gross * (1 - spread) * (1 - fee - tax)).quantize(WON, ROUND_DOWN)
+                    reason = {"strategy": k, "summary": "계좌 잔고에 맞춤 (밖에서 판 것으로 보고 현재가로 기록)"}
+                    self.s.run("INSERT INTO trades(ts,day,client_id,strategy,symbol,side,qty,price,fx,cost_krw,cash_krw,reason)"
+                               " VALUES(?,?,?,?,?,'SELL',?,?,?,?,?,?)", now(), self.src.day(), f"fix-{now()}-{k}-{sym}", k,
+                               sym, str(n), str(c["price"]), str(self.src.fx()), str(gross - cash), str(cash),
+                               json.dumps(reason, ensure_ascii=False))
+                    lack -= n
+            self.reconcile(cs)
+            self.s.event("info", "기록을 계좌 잔고에 맞췄습니다")
+
+    def _fresh(self):
+        try:
+            return self.companies()
+        except SourceError as x:
+            raise UserError(f"{x}. 연결된 뒤 다시 시도하세요")
 
     # ---- 자동 운용 ----
-    def candidates(self, companies=None):
+    def candidates(self, companies):
         conf, cards = self.settings()
         out = []
-        for c in (companies or self.src.companies()).values():
+        for c in companies.values():
             for k in S.CARDS:
                 r = S.score(k, c, cards[k])
                 out.append({"strategy": k, "strategy_name": S.CARDS[k]["name"], "symbol": c["symbol"],
@@ -182,20 +456,32 @@ class Engine:
     def _reason(self, strategy, r, summary):
         return {"strategy": strategy, "summary": summary, "score": r["score"], "checks": r["checks"]}
 
-    def run_cycle(self):
+    def run_cycle(self, markets=("KR", "US")):
+        """점검 한 번. 결과는 ok, error, stopped, mismatch 중 하나다."""
         with self.lock:
+            try:
+                companies = self.companies()
+            except SourceError as x:
+                self.failed(str(x))
+                return "error"
+            conf, cards = self.settings()
+            day, auto = self.src.day(), conf["mode"] == "auto"
+            self._sync_orders(companies)
             if self.s.get("stopped", False):
                 self.s.event("warn", "긴급 정지 상태라 매매를 건너뛰었습니다")
-                return
-            conf, cards = self.settings()
-            companies, day = self.src.companies(), self.src.day()
-            auto = conf["mode"] == "auto"
+                self.snapshot(companies)
+                return "stopped"
+            if self.reconcile(companies):
+                self.snapshot(companies)
+                return "mismatch"
             self.s.run("UPDATE proposals SET status='expired' WHERE status='pending' AND kind IN('buy','sell')")
 
             for (k, sym), p in self.s.positions().items():
                 c = companies.get(sym)
                 if not c:
                     self.s.event("warn", f"{sym} 시세가 없어 점검하지 못했습니다")
+                    continue
+                if c["market"] not in markets:
                     continue
                 r, stop = S.score(k, c, cards[k]), D(str(cards[k]["stop_loss"]))
                 avg = p["cost_native"] / p["qty"]
@@ -214,30 +500,49 @@ class Engine:
 
             self._check_guard(companies)
             if not self.s.get("halted", False):
-                self._buy_round(companies, conf, day, auto)
+                self._buy_round(companies, conf, day, auto, markets)
+            waiting = self.s.rows("SELECT COUNT(*) n FROM proposals WHERE status='pending' AND kind<>'review'")[0]["n"]
+            if waiting:
+                self.notify(f"ask-{day}-{'-'.join(markets)}", f"승인할 매매가 {waiting}건 있습니다", "앱에서 근거를 확인해 주세요.")
             self.snapshot(companies)
+            self._milestones()
+            self.s.set("last_ok", now())
+            self.s.set("last_error", None)
+            try:
+                self.s.backup()
+            except (OSError, sqlite3.Error) as x:
+                self.s.event("alert", f"백업하지 못했습니다 ({type(x).__name__})")
+            return "ok"
 
-    def _buy_round(self, companies, conf, day, auto):
+    def _buy_round(self, companies, conf, day, auto, markets):
         cands = self.candidates(companies)
         weights, equity = self.weights(cands), self.equity(companies)
         sold = {(t["strategy"], t["symbol"]) for t in
                 self.s.rows("SELECT strategy,symbol FROM trades WHERE day=? AND side='SELL'", day)}
         cap = equity * D(str(conf["max_symbol_pct"])) / 100
         reserve = equity * D(str(conf["cash_reserve_pct"])) / 100
-        planned, planned_sym = {}, {}
+        sector_cap = equity * D(str(conf["max_sector_pct"])) / 100
+        soon = (date.fromisoformat(day) + timedelta(days=conf["earnings_days"])).isoformat()
+        busy = {(o["strategy"], o["symbol"]) for o in self.open_orders()}
+        planned, planned_sym, planned_sector = {}, {}, {}
         for x in cands:
             k, sym = x["strategy"], x["symbol"]
             pos = self.s.positions()
-            if not x["pass"] or k not in weights or sym in conf["excluded"] or (k, sym) in pos or (k, sym) in sold:
+            if not x["pass"] or k not in weights or sym in conf["excluded"] or (k, sym) in pos or (k, sym) in sold \
+                    or (k, sym) in busy or x["market"] not in markets:
                 continue
+            c = companies[sym]
+            if conf["earnings_days"] and day <= (c.get("next_earnings") or "") <= soon:
+                continue  # 실적 발표 직전에는 새로 사지 않는다
             held = {key: self.value(p["qty"], companies[key[1]]) if key[1] in companies else p["cost_krw"]
                     for key, p in pos.items()}
             budget = (equity - reserve) * weights[k]
             room = budget - sum(v for key, v in held.items() if key[0] == k) - planned.get(k, 0)
             sym_room = cap - sum(v for key, v in held.items() if key[1] == sym) - planned_sym.get(sym, 0)
-            amount = min(room, sym_room, budget / 2, self.s.cash() - reserve - sum(planned.values()))
-            c = companies[sym]
-            qty, spent, _ = self.plan_buy(c, amount)
+            sector_room = sector_cap - planned_sector.get(c["sector"], 0) - sum(
+                v for key, v in held.items() if companies.get(key[1], {}).get("sector") == c["sector"])
+            amount = min(room, sym_room, sector_room, budget / 2, self.free_cash() - reserve - sum(planned.values()))
+            qty, spent, _, _ = self.plan_buy(c, amount)
             if not qty:
                 continue
             passed = ", ".join(ch["label"] for ch in x["checks"] if ch["ok"])
@@ -248,6 +553,7 @@ class Engine:
                 self._propose("buy", k, c, {"reason": reason, "limit": str(amount), "amount": str(spent), "qty": str(qty)})
                 planned[k] = planned.get(k, 0) + spent
                 planned_sym[sym] = planned_sym.get(sym, 0) + spent
+                planned_sector[c["sector"]] = planned_sector.get(c["sector"], 0) + spent
 
     def _propose(self, kind, k, c, body):
         self.s.run("INSERT INTO proposals(ts,kind,strategy,symbol,body) VALUES(?,?,?,?,?)", now(), kind, k,
@@ -265,6 +571,8 @@ class Engine:
             return
         self.s.set("halted", True)
         self.s.event("alert", f"원금 대비 손실이 {loss:.1f}%입니다. 신규 매수를 멈췄습니다")
+        self.notify(f"loss-{self.src.day()}", f"손실이 {loss:.1f}%입니다", "새 매수를 멈췄습니다. 종목별로 어떻게 할지 정해 주세요.")
+        self.cancel_buys(companies)
         self.s.run("UPDATE proposals SET status='expired' WHERE status='pending'")
         market = [(c["price"] / D(str(c["high52"])) - 1) * 100 for c in companies.values() if c.get("high52")]
         for (k, sym), p in self.s.positions().items():
@@ -273,11 +581,11 @@ class Engine:
                 continue
             ev = evaluate(c, cards, conf["buy_score"], conf["sell_score"], p["reason"])
             val = self.value(p["qty"], c)
-            qty, spent, _ = self.plan_buy(c, val / 2)
+            qty, spent, _, _ = self.plan_buy(c, val / 2)
             after = None
             if qty:
                 new = val + self.value(qty, c)
-                after = {"qty": str(qty), "spend": str(spent), "limit": str(min(val / 2, self.s.cash())),
+                after = {"qty": str(qty), "spend": str(spent), "limit": str(min(val / 2, self.free_cash())),
                          "avg_before": f"{p['cost_native'] / p['qty']:.2f}",
                          "avg_after": f"{(p['cost_native'] + qty * c['price']) / (p['qty'] + qty):.2f}",
                          "weight_after": f"{new / equity * 100:.1f}",
@@ -294,7 +602,7 @@ class Engine:
         """신규 매수를 다시 허용한다. 손실이 남아 있으면 한도만큼 더 잃었을 때 다시 멈춘다."""
         with self.lock:
             conf, _ = self.settings()
-            loss = self.loss_pct(self.equity(self.src.companies()))
+            loss = self.loss_pct(self.equity(self._fresh()))
             step = D(str(conf["loss_limit"]))
             self.s.set("guard_next", str(loss + step) if loss >= step else None)
             self.s.set("halted", False)
@@ -312,7 +620,9 @@ class Engine:
             if choice in ("add", "sell", "approve"):
                 if self.s.get("stopped", False):
                     raise UserError("긴급 정지 상태에서는 매매할 수 없습니다")
-                c = self.src.companies().get(p["symbol"])
+                if self.s.get("mismatch"):
+                    raise UserError("계좌 잔고와 기록이 달라 매매할 수 없습니다. 먼저 잔고를 확인하세요")
+                c = self._fresh().get(p["symbol"])
                 if not c:
                     raise UserError("현재 시세가 없어 처리할 수 없습니다")
                 k, cid = p["strategy"], f"proposal-{pid}"
@@ -330,8 +640,16 @@ class Engine:
                         raise UserError("손실 한도로 신규 매수가 멈춘 상태입니다")
                     ok = self.buy(k, c, D(body["limit"]), body["reason"], cid)
                 if not ok:
-                    raise UserError("현금·보유 수량이 부족하거나 가격이 바뀌어 처리하지 못했습니다")
+                    raise UserError("처리하지 못했습니다. 현금·보유 수량, 하루 매수 한도, 체결 대기 중인 주문을 확인하세요")
             self.s.run("UPDATE proposals SET status=? WHERE id=?", choice, pid)
+            c = self._seen.get(p["symbol"])
+            if c:
+                kept = choice if p["kind"] == "review" else f"{choice}-{p['kind']}"
+                # 같은 날 같은 종목에 여러 투자법으로 내린 같은 결정은 한 번만 남긴다
+                if not self.s.rows("SELECT 1 FROM decisions WHERE day=? AND symbol=? AND choice=?",
+                                   self.src.day(), p["symbol"], kept):
+                    self.s.run("INSERT INTO decisions(day,symbol,name,choice,price) VALUES(?,?,?,?,?)",
+                               self.src.day(), p["symbol"], c["name"], kept, str(c["price"]))
 
     # ---- 화면용 ----
     def deposit(self, amount):
@@ -340,33 +658,83 @@ class Engine:
             if a != a.to_integral_value():
                 raise UserError("입금액은 원 단위로 입력하세요")
             self.s.run("INSERT INTO deposits(ts,amount) VALUES(?,?)", now(), str(a))
-            self.s.event("info", f"[가상] {a:,}원 입금")
+            self.s.event("info", f"[모의] {a:,}원 입금")
 
     def set_stop(self, on):
         with self.lock:
             self.s.set("stopped", bool(on))
+            if on and self._seen:
+                self.cancel_buys(self._seen)
             self.s.event("alert" if on else "info", "긴급 정지했습니다" if on else "긴급 정지를 풀었습니다")
 
     def save_holding(self, symbol, qty, avg_price):
         with self.lock:
             sym = str(symbol).strip().upper()
-            if sym not in self.src.companies():
+            if sym not in self._fresh():
                 raise UserError(f"{sym or '빈 종목코드'}은(는) 지금 데이터에 없는 종목입니다")
-            self.s.run("INSERT OR REPLACE INTO manual_holdings VALUES(?,?,?)", sym,
+            self.s.run("INSERT OR REPLACE INTO manual_holdings VALUES(?,?,?,'manual')", sym,
                        str(positive(qty, "수량")), str(positive(avg_price, "평균 매수가")))
 
     def delete_holding(self, symbol):
         with self.lock:
             self.s.run("DELETE FROM manual_holdings WHERE symbol=?", str(symbol))
 
+    def strategy_pnl(self, companies):
+        out = {}
+        for table in ("trades", "income"):
+            for t in self.s.rows(f"SELECT strategy,cash_krw FROM {table}"):
+                out[t["strategy"]] = out.get(t["strategy"], D(0)) + D(t["cash_krw"])
+        for (k, sym), p in self.s.positions().items():
+            out[k] += self.value(p["qty"], companies[sym]) if sym in companies else p["cost_krw"]
+        return {k: str(v) for k, v in out.items()}
+
     def snapshot(self, companies):
         self.s.run("INSERT OR REPLACE INTO equity VALUES(?,?,?)", self.src.day(),
                    str(self.equity(companies)), str(self.s.principal()))
+        b = self.src.benchmark()
+        self.s.run("INSERT OR REPLACE INTO daily VALUES(?,?,?,?)", self.src.day(), b["KR"], b["US"],
+                   json.dumps(self.strategy_pnl(companies)))
+
+    def _milestones(self):
+        first = self.s.rows("SELECT MIN(day) d FROM equity WHERE principal<>'0'")[0]["d"]
+        if first:
+            gone = (date.fromisoformat(self.src.day()) - date.fromisoformat(first)).days
+            for days, label in report.PERIODS:
+                if gone >= days:
+                    self.notify(f"report-{first}-{days}", f"{label} 보고서가 나왔습니다", "보고서 화면에서 결과를 확인하세요.")
+
+    def exposure(self, companies):
+        """프로그램이 산 종목과 직접 산 종목을 합친 업종 비중."""
+        out = {}
+        items = [(sym, p["qty"]) for (_, sym), p in self.s.positions().items()]
+        items += [(h["symbol"], D(h["qty"])) for h in self.s.rows("SELECT * FROM manual_holdings")]
+        for sym, q in items:
+            if sym in companies:
+                sec = companies[sym]["sector"]
+                out[sec] = out.get(sec, D(0)) + self.value(q, companies[sym])
+        total = sum(out.values())
+        return [{"sector": k, "pct": round(float(v / total * 100))} for k, v in
+                sorted(out.items(), key=lambda x: -x[1])] if total else []
+
+    def themes(self, companies):
+        out = {}
+        for c in companies.values():
+            for n in c.get("news") or []:
+                for name in n["themes"]:
+                    x = out.setdefault(name, {"name": name, "count": 0, "tone": 0, "companies": []})
+                    x["count"] += 1
+                    x["tone"] += n["tone"]
+                    if c["name"] not in x["companies"]:
+                        x["companies"].append(c["name"])
+        return sorted(out.values(), key=lambda x: (-x["tone"], -x["count"]))
 
     def state(self):
         with self.lock:
             conf, cards = self.settings()
-            cs = self.src.companies()
+            try:
+                cs, offline = self.companies(), False
+            except SourceError:
+                cs, offline = self._seen, True
             equity, cands = self.equity(cs), self.candidates(cs)
 
             def holding(sym, qty, cost, val, avg, ev, **extra):
@@ -390,14 +758,40 @@ class Engine:
                 c, qty, avg = cs.get(h["symbol"]), D(h["qty"]), D(h["avg_price"])
                 fx = self.src.fx() if c and c["currency"] == "USD" else 1
                 manual.append(holding(h["symbol"], qty, qty * avg * fx, self.value(qty, c) if c else None, avg,
-                                      evaluate(c, cards, conf["buy_score"], conf["sell_score"]) if c else None))
+                                      evaluate(c, cards, conf["buy_score"], conf["sell_score"]) if c else None,
+                                      source=h["source"]))
             w = self.weights(cands)
+            today, last = self.src.day(), self.s.get("last_runs", {})
+            later = (date.fromisoformat(today) + timedelta(days=14)).isoformat()
+            mine = {x["symbol"] for x in program + manual}
+            names = {k: v["name"] for k, v in S.CARDS.items()}
+            at = datetime.now().astimezone()
+            _, diff = self._direct()
             return {
                 "source": self.src.name, "day": self.src.day(), "equity": f"{equity:.0f}",
                 "cash": f"{self.s.cash():.0f}", "principal": f"{self.s.principal():.0f}",
                 "return_pct": f"{-self.loss_pct(equity):.2f}",
                 "stopped": self.s.get("stopped", False), "halted": self.s.get("halted", False),
                 "settings": conf,
+                "offline": offline, "autorun": self.s.get("autorun", "off"),
+                "last_ok": self.s.get("last_ok"), "last_error": self.s.get("last_error"),
+                "next_runs": {scheduler.NAMES[m]: scheduler.next_run(m, at, last, self.src.closed) for m in ("KR", "US")},
+                "mismatch": [cs[s]["name"] if s in cs else s for s in self.s.get("mismatch") or []],
+                "unimported": 0 if self.s.get("import_on", False) else sum(q > 0 for q in diff.values()),
+                "open_orders": [{"name": cs[o["symbol"]]["name"] if o["symbol"] in cs else o["symbol"],
+                                 "side": o["side"], "status": o["status"]} for o in self.open_orders()],
+                "themes": self.themes(cs), "exposure": self.exposure(cs),
+                "upcoming": sorted(({"name": c["name"], "day": c["next_earnings"], "held": c["symbol"] in mine}
+                                    for c in cs.values() if today <= c["next_earnings"] <= later),
+                                   key=lambda x: (not x["held"], x["day"])),
+                "reports": [{"label": label, **x} for days, label in report.PERIODS
+                            if (x := report.build(self.s, days, names))],
+                "decisions": report.review(self.s, cs, today),
+                "notices": self.s.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"),
+                "connections": [["시세·재무·공시", self.src.name], ["뉴스 분석", self.ai.name],
+                                ["계좌·주문", self.broker.name], ["알림", self.notifier.name]],
+                "ai_used": f"{self.ai_used():.0f}",
+                "test": {"fill": self.broker.scenario(), "outage": self.s.get("v_outage", False)},
                 "stocks": [{"symbol": x["symbol"], "name": x["name"], "currency": x["currency"],
                             "price": str(x["price"])} for x in cs.values()],
                 "cards": [{"key": k, "name": v["name"], "desc": v["desc"], **cards[k],

@@ -34,6 +34,10 @@ def evaluate(c, conf, buy_score, sell_score, bought=None):
         cons.append("적자 상태")
     else:
         judge("per", "PER", lambda v: v <= 15, lambda v: v > 40, "배")
+    if c.get("next_earnings"):
+        links_note = f"다음 실적 발표 {c['next_earnings']}"
+    else:
+        links_note = None
     judge("near_high", "52주 최고가 대비 가격", lambda v: False, lambda v: v < 70)
     links = []
     for n in c.get("news") or []:
@@ -73,4 +77,4 @@ def evaluate(c, conf, buy_score, sell_score, bought=None):
     return {"symbol": c["symbol"], "name": c["name"], "opinion": opinion, "why": why, "views": views,
             "pros": pros or ["뚜렷한 긍정 근거를 찾지 못했습니다"],
             "cons": cons or ["수치에서 뚜렷한 부정 근거를 찾지 못했습니다. 위험이 없다는 뜻은 아닙니다"],
-            "missing": missing, "links": links, "thesis": thesis}
+            "missing": missing, "note": links_note, "links": links, "thesis": thesis}

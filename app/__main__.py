@@ -2,9 +2,10 @@ import argparse
 from pathlib import Path
 
 from .engine import Engine
-from .sample import SampleSource
+from .scheduler import Scheduler
 from .server import make
 from .store import Store
+from .virtual import VirtualSource
 
 
 def main():
@@ -15,8 +16,10 @@ def main():
     o = a.parse_args()
     Path(o.db).parent.mkdir(parents=True, exist_ok=True)
     store = Store(o.db)
-    srv = make(Engine(store, SampleSource(store)), o.port, o.allow_host)
-    print(f"http://127.0.0.1:{srv.server_address[1]} 에서 실행 중 (가상 매매·예시 데이터). 종료: Ctrl+C", flush=True)
+    engine = Engine(store, VirtualSource(store))
+    srv = make(engine, o.port, o.allow_host)
+    Scheduler(engine).start()
+    print(f"http://127.0.0.1:{srv.server_address[1]} 에서 실행 중 (모의 매매·가상 데이터). 종료: Ctrl+C", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

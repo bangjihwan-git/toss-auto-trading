@@ -1,23 +1,27 @@
 import json
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from app import strategies as S
 from app.engine import Engine, UserError
 from app.evaluate import evaluate
-from app.sample import SampleSource
+from app import scheduler
 from app.server import make
 from app.store import Store
 from app.toss import TossError, TossReader
+from app.virtual import VirtualSource
 
 
 def new(deposit=100000):
     st = Store(":memory:")
-    e = Engine(st, SampleSource(st))
+    e = Engine(st, VirtualSource(st))
     if deposit:
         e.deposit(deposit)
     return e
@@ -32,12 +36,14 @@ class Trading(unittest.TestCase):
     def test_buys_within_cash_and_symbol_cap(self):
         e = new()
         e.run_cycle()
-        cs, pos = e.src.companies(), e.s.positions()
+        cs, pos = e.companies(), e.s.positions()
         self.assertTrue(pos)
         self.assertGreaterEqual(e.s.cash(), 20000)  # 추가매수용 예비 현금
         for sym in {k[1] for k in pos}:
             total = sum(e.value(p["qty"], cs[sym]) for k, p in pos.items() if k[1] == sym)
             self.assertLessEqual(total, 30000)
+        for sec in {c["sector"] for c in cs.values()}:
+            self.assertLessEqual(sum(e.value(p["qty"], cs[k[1]]) for k, p in pos.items() if cs[k[1]]["sector"] == sec), 60000)
         for (_, sym), p in pos.items():
             if sym.startswith("KR"):
                 self.assertEqual(p["qty"], int(p["qty"]))  # 국내는 1주 단위
@@ -53,7 +59,7 @@ class Trading(unittest.TestCase):
 
     def test_same_client_id_is_rejected(self):
         e = new()
-        c, r = e.src.companies()["KR-B"], {"strategy": "lynch", "summary": "t", "checks": []}
+        c, r = e.companies()["KR-B"], {"strategy": "lynch", "summary": "t", "checks": []}
         self.assertTrue(e.buy("lynch", c, D(20000), r, "same"))
         cash = e.s.cash()
         self.assertFalse(e.buy("lynch", c, D(20000), r, "same"))
@@ -62,7 +68,7 @@ class Trading(unittest.TestCase):
     def test_round_trip_loses_only_costs(self):
         e = new()
         for sym in ("KR-B", "US-B"):
-            c, r = e.src.companies()[sym], {"strategy": "lynch", "summary": "t", "checks": []}
+            c, r = e.companies()[sym], {"strategy": "lynch", "summary": "t", "checks": []}
             e.buy("lynch", c, D(30000), r, sym + "b")
             e.sell("lynch", c, r, sym + "s")
         self.assertEqual(e.s.positions(), {})
@@ -153,16 +159,246 @@ class LossGuard(unittest.TestCase):
     def test_resume_then_halts_again_on_deeper_loss(self):
         e = self.halted()
         e.resume()
-        e._check_guard(e.src.companies())
+        e._check_guard(e.companies())
         self.assertFalse(e.s.get("halted"))
         e.src.shock(40)
-        e._check_guard(e.src.companies())
+        e._check_guard(e.companies())
         self.assertTrue(e.s.get("halted"))
+
+
+class Orders(unittest.TestCase):
+    def fill(self, mode):
+        e = new()
+        e.s.set("v_fill", mode)
+        e.run_cycle()
+        return e
+
+    def test_lost_reply_does_not_buy_twice(self):
+        e = self.fill("timeout")
+        self.assertTrue(e.s.positions())
+        self.assertEqual(e.reconcile(e.companies()), [])  # 계좌와 장부가 일치
+
+    def test_unknown_order_blocks_then_recovers(self):
+        e = self.fill("lost")
+        self.assertEqual(e.s.positions(), {})
+        self.assertGreaterEqual(e.free_cash(), 0)
+        n = len(e.s.rows("SELECT * FROM orders"))
+        self.assertEqual(e.run_cycle(), "mismatch")
+        self.assertEqual(len(e.s.rows("SELECT * FROM orders")), n)  # 새 주문을 내지 않음
+        e.s.set("v_fill", "normal")
+        self.assertEqual(e.run_cycle(), "ok")
+        self.assertTrue(e.s.positions())
+        self.assertGreaterEqual(e.s.cash(), 0)
+
+    def test_partial_fill_completes_same_day_or_cancels_next_day(self):
+        e = self.fill("partial")
+        self.assertTrue(e.open_orders())
+        self.assertLess(e.free_cash(), e.s.cash())
+        half = sum(p["qty"] for p in e.s.positions().values())
+        e._sync_orders(e.companies())
+        self.assertEqual(e.open_orders(), [])
+        self.assertGreater(sum(p["qty"] for p in e.s.positions().values()), half)
+        e = self.fill("partial")
+        before = e.s.positions()
+        e.src.advance()
+        e._sync_orders(e.companies())
+        self.assertEqual(e.open_orders(), [])
+        self.assertEqual(before, e.s.positions())
+        self.assertEqual(e.reconcile(e.companies()), [])
+
+    def test_rejected_order_changes_nothing(self):
+        e = self.fill("reject")
+        self.assertEqual((e.s.positions(), e.s.cash()), ({}, 100000))
+        self.assertTrue(e.s.rows("SELECT * FROM notices WHERE key LIKE 'reject%'"))
+
+    def test_stop_cancels_waiting_buys(self):
+        e = self.fill("partial")
+        e.set_stop(True)
+        self.assertEqual(e.open_orders(), [])
+
+    def test_daily_buy_limits(self):
+        e = new()
+        e.save_settings({"max_buys_day": 2}, {})
+        for _ in range(3):
+            e.run_cycle()
+        self.assertEqual(len(e.s.rows("SELECT * FROM orders WHERE side='BUY'")), 2)
+        e = new()
+        e.save_settings({"max_buy_day_pct": 10}, {})
+        e.run_cycle()
+        self.assertGreaterEqual(e.s.cash(), 90000)
+
+
+class Account(unittest.TestCase):
+    def test_import_separates_direct_shares(self):
+        e = new()
+        e.run_cycle()
+        e.import_holdings()
+        got = {h["symbol"]: h for h in e.s.rows("SELECT * FROM manual_holdings")}
+        self.assertEqual(D(got["US-B"]["qty"]), 3)
+        self.assertAlmostEqual(float(got["US-B"]["avg_price"]), 95, places=1)
+        self.assertEqual(set(got), {"US-B", "KR-D"})
+        for _ in range(30):
+            e.src.advance()
+            self.assertEqual(e.run_cycle(), "ok")
+        self.assertEqual(D(e.s.rows("SELECT * FROM manual_holdings WHERE symbol='KR-D'")[0]["qty"]), 10)
+
+    def test_outside_sale_blocks_until_accepted(self):
+        e = new()
+        e.run_cycle()
+        sym = next(iter(e.s.positions()))[1]
+        e.broker.sell_outside(sym, D(10**6))
+        self.assertEqual(e.run_cycle(), "mismatch")
+        e.accept_broker()
+        self.assertNotIn(sym, {k[1] for k in e.s.positions()})
+        self.assertEqual(e.run_cycle(), "ok")
+
+    def test_split_keeps_value_and_does_not_trigger_stop_loss(self):
+        e = new()
+        e.run_cycle()
+        e.import_holdings()
+        k, sym = next(iter(e.s.positions()))
+        qty, before = e.s.positions()[k, sym]["qty"], e.equity(e.companies())
+        e.src.add_action("split", sym, 5)
+        after = e.equity(e.companies())
+        self.assertEqual(e.s.positions()[k, sym]["qty"], qty * 5)
+        self.assertAlmostEqual(float(after / before), 1, places=3)
+        e.companies()
+        self.assertEqual(e.s.positions()[k, sym]["qty"], qty * 5)  # 두 번 반영하지 않음
+        self.assertEqual(e.run_cycle(), "ok")
+        self.assertEqual(e.s.rows("SELECT * FROM trades WHERE side='SELL'"), [])
+
+    def test_reverse_split_pays_fraction_in_cash(self):
+        e = new()
+        c, r = e.companies()["KR-B"], {"strategy": "lynch", "summary": "t", "checks": []}
+        e.buy("lynch", c, D(30000), r, "x")
+        self.assertEqual(e.s.positions()["lynch", "KR-B"]["qty"], 3)
+        before = e.equity(e.companies())
+        e.src.add_action("split", "KR-B", "0.5")
+        after = e.equity(e.companies())
+        self.assertEqual(e.s.positions()["lynch", "KR-B"]["qty"], 1)
+        self.assertAlmostEqual(float(after / before), 1, places=3)
+
+    def test_dividend_paid_once(self):
+        e = new()
+        e.run_cycle()
+        sym, cash = next(iter(e.s.positions()))[1], e.s.cash()
+        e.src.add_action("dividend", sym, 100 if sym.startswith("KR") else 1)
+        e.companies()
+        paid = e.s.cash()
+        self.assertGreater(paid, cash)
+        e.companies()
+        self.assertEqual(e.s.cash(), paid)
+
+
+class Operations(unittest.TestCase):
+    def test_outage_is_reported_and_recovers(self):
+        e = new()
+        e.run_cycle()
+        before = e.state()["equity"]
+        e.src.outage(True)
+        self.assertEqual(e.run_cycle(), "error")
+        st = e.state()
+        self.assertTrue(st["offline"] and st["last_error"])
+        self.assertEqual(st["equity"], before)
+        e.src.outage(False)
+        self.assertEqual(e.run_cycle(), "ok")
+        self.assertIsNone(e.state()["last_error"])
+
+    def test_news_budget(self):
+        e = new()
+        e.save_settings({"ai_budget_month": 0}, {})
+        self.assertIsNone(e.companies()["KR-A"]["news"])
+        self.assertEqual(e.ai_used(), 0)
+        e.save_settings({"ai_budget_month": 3000}, {})
+        e.companies()
+        used = e.ai_used()
+        e.companies()
+        self.assertTrue(used > 0 and e.ai_used() == used)  # 같은 기사는 한 번만 분석
+
+    def test_no_buy_before_earnings(self):
+        e = new()
+        for _ in range(40):
+            for x in e.s.rows("SELECT symbol FROM orders WHERE day=? AND side='BUY'", e.src.day()):
+                gap = date.fromisoformat(e.companies()[x["symbol"]]["next_earnings"]) - date.fromisoformat(e.src.day())
+                self.assertGreater(gap.days, 3)
+            e.src.advance()
+            e.run_cycle()
+
+    def test_report_ignores_deposits(self):
+        e = new()
+        e.run_cycle()
+        first = e.state()["reports"][-1]["return_pct"]
+        e.deposit(1000000)
+        e.snapshot(e.companies())
+        e.src.advance()
+        e.save_settings({"excluded": [c for c in e.companies()]}, {})
+        e.run_cycle()
+        self.assertLess(abs(e.state()["reports"][-1]["return_pct"] - first), 5)
+
+    def test_report_matches_ledger_without_new_deposits(self):
+        e = new()
+        for _ in range(50):
+            e.src.advance()
+            e.run_cycle()
+        st = e.state()
+        self.assertAlmostEqual(st["reports"][-1]["return_pct"], float(st["return_pct"]), places=1)
+        self.assertAlmostEqual(sum(int(s["pnl"]) for s in st["reports"][-1]["strategies"]), int(st["equity"]) - 100000, delta=5)
+        self.assertIn("1개월 보고서가 나왔습니다", [n["title"] for n in st["notices"]])
+
+    def test_backup_and_old_database(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "paper.db"
+            st = Store(path)
+            e = Engine(st, VirtualSource(st))
+            e.deposit(100000)
+            e.run_cycle()
+            copy = Store(st.backup())
+            self.assertEqual(copy.cash(), st.cash())
+            copy.db.close()
+            # 이전 버전처럼 가상 계좌가 없는 기록도 이어받는다
+            st.db.executescript("DROP TABLE vb_hold; DROP TABLE vb_orders; DELETE FROM settings WHERE key='vb_seeded';")
+            self.assertEqual(Engine(st, VirtualSource(st)).reconcile(e.companies()), [])
+            st.db.close()
+
+
+class Schedule(unittest.TestCase):
+    never = staticmethod(lambda m, d: d.weekday() >= 5)
+
+    def at(self, *a):
+        return datetime(*a, tzinfo=scheduler.KST)
+
+    def due(self, now, last=None):
+        return [m for m, _ in scheduler.due(now, last or {}, self.never)]
+
+    def test_hours_and_daylight_saving(self):
+        self.assertEqual(self.due(self.at(2026, 1, 7, 9, 0)), [])
+        self.assertEqual(self.due(self.at(2026, 1, 7, 9, 30)), ["KR"])
+        self.assertEqual(self.due(self.at(2026, 1, 7, 9, 30), {"KR": "2026-01-07"}), [])
+        self.assertEqual(self.due(self.at(2026, 1, 7, 23, 59)), [])      # 겨울은 자정부터
+        self.assertEqual(self.due(self.at(2026, 1, 8, 0, 0)), ["US"])
+        self.assertEqual(self.due(self.at(2026, 7, 8, 23, 0)), ["US"])   # 서머타임은 한 시간 빠르다
+        self.assertEqual(self.due(self.at(2026, 1, 10, 0, 30)), ["US"])  # 한국 토요일 새벽은 미국 금요일
+        self.assertEqual(self.due(self.at(2026, 1, 12, 0, 30)), [])
+        for d, h in ((date(2026, 3, 7), -5), (date(2026, 3, 8), -4), (date(2026, 10, 31), -4), (date(2026, 11, 1), -5)):
+            self.assertEqual(scheduler.us_zone(d).utcoffset(None), timedelta(hours=h))
+
+    def test_tick_runs_each_market_once_and_reports_gap(self):
+        e = new()
+        e.set_autorun("schedule")
+        s, utc = scheduler.Scheduler(e), timezone.utc
+        for i in range(5):
+            s.tick(self.at(2026, 1, 7, 9, 31).astimezone(utc), 1000 + i * 100)
+        self.assertEqual(e.src.index(), 1)
+        self.assertTrue(all(sym.startswith("KR") for _, sym in e.s.positions()))
+        s.tick(self.at(2026, 1, 8, 0, 5).astimezone(utc), 9000)
+        self.assertEqual(e.src.index(), 1)  # 같은 거래일이라 날짜를 또 넘기지 않음
+        self.assertEqual(e.s.get("last_runs"), {"KR": "2026-01-07", "US": "2026-01-07"})
+        self.assertTrue(e.s.rows("SELECT * FROM notices WHERE key LIKE 'gap%'"))
 
 
 class Evaluation(unittest.TestCase):
     def ev(self, sym, bought=None, **change):
-        c = {**new(0).src.companies()[sym], **change}
+        c = {**new(0).companies()[sym], **change}
         return evaluate(c, S.defaults(), 75, 40, bought)
 
     def test_opinions(self):
@@ -177,7 +413,7 @@ class Evaluation(unittest.TestCase):
         self.assertIn("최근 뉴스", r["missing"])
 
     def test_broken_thesis(self):
-        c = new(0).src.companies()["KR-B"]
+        c = new(0).companies()["KR-B"]
         bought = {"strategy": "buffett", **S.score("buffett", c, S.defaults()["buffett"])}
         r = self.ev("KR-B", bought, roe_avg=5, roe_min=1, debt_ratio=300)
         self.assertFalse(r["thesis"]["valid"])
