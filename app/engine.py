@@ -61,6 +61,7 @@ class Engine:
         self.broker = VirtualBroker(store, source)
         self.rules, self.notifier = VirtualAnalyzer(), VirtualNotifier()
         self.ai, self.ai_wait = ai, 0  # ai가 없으면 낱말 규칙만 쓴다
+        self.ai_lock = threading.Lock()
         self._seen = {}  # 연결이 끊겼을 때 보여줄 마지막 시세
 
     # ---- 자료와 알림 ----
@@ -79,13 +80,14 @@ class Engine:
         return today, x.get("n", 0) if x.get("day") == today else 0
 
     def _ask_ai(self, titles):
-        """무료 모델을 차례로 시도한다. 모두 실패하면 마지막 오류를 낸다."""
+        """무료 모델을 차례로 시도한다. 답을 기다리는 동안 self.lock을 잡지 않아 화면이 멈추지 않는다."""
         error = None
         for model in self.ai.models:
-            today, n = self.ai_calls()
-            if n >= self.settings()[0]["ai_calls_day"]:
-                raise error or AIError("오늘 정한 AI 요청 횟수를 다 썼습니다")
-            self.s.set("ai_calls", {"day": today, "n": n + 1})  # 실패해도 한도에 들어가므로 먼저 센다
+            with self.lock:
+                today, n = self.ai_calls()
+                if n >= self.settings()[0]["ai_calls_day"]:
+                    raise error or AIError("오늘 정한 AI 요청 횟수를 다 썼습니다")
+                self.s.set("ai_calls", {"day": today, "n": n + 1})  # 실패해도 한도에 들어가므로 먼저 센다
             try:
                 return self.ai.ask(model, titles)
             except AIError as x:
@@ -94,43 +96,62 @@ class Engine:
                     break
         raise error
 
-    def _analyze_news(self, companies):
-        """아직 AI가 읽지 않은 제목만 묶어서 보낸다. 실패해도 매매 점검은 낱말 규칙으로 계속한다."""
-        if not self.ai or not self.settings()[0]["ai_calls_day"] or time.monotonic() < self.ai_wait:
+    def refresh_news(self):
+        """AI가 아직 읽지 않은 제목만 묶어서 보낸다. 매매 점검과 따로 돌고, 늦거나 실패하면 낱말 규칙이 대신한다."""
+        if not self.ai or time.monotonic() < self.ai_wait:
             return
-        done = {r["title"] for r in self.s.rows("SELECT title FROM news_ai")}
-        titles = list(dict.fromkeys(a["title"] for c in companies.values() for a in c["articles"]
-                                    if a["title"] not in done))
-        for i in range(0, len(titles), BATCH):
-            part = titles[i:i + BATCH]
-            try:
-                got, model = self._ask_ai(part)
-            except AIError as x:
-                self.ai_wait = time.monotonic() + 600
-                self._ai_result(str(x))
-                return
-            for n, result in got.items():
-                self.s.run("INSERT OR REPLACE INTO news_ai VALUES(?,?,?,?)", part[n - 1], now(), model,
-                           json.dumps(result, ensure_ascii=False))
-            self._ai_result(None)
+        with self.ai_lock:
+            while True:
+                with self.lock:
+                    if not self.settings()[0]["ai_calls_day"]:
+                        return
+                    try:
+                        companies = self.src.companies()
+                    except SourceError:
+                        return
+                    done = {r["title"] for r in self.s.rows("SELECT title FROM news_ai")}
+                titles = list(dict.fromkeys(a["title"] for c in companies.values() for a in c["articles"]
+                                            if a["title"] not in done))[:BATCH]
+                if not titles:
+                    return
+                try:
+                    got, model = self._ask_ai(titles)
+                except AIError as x:
+                    self.ai_wait = time.monotonic() + 600
+                    self._ai_result(str(x))
+                    return
+                with self.lock:
+                    for n, result in got.items():
+                        self.s.run("INSERT OR REPLACE INTO news_ai VALUES(?,?,?,?)", titles[n - 1], now(), model,
+                                   json.dumps(result, ensure_ascii=False))
+                    self._ai_result(None)
+                if len(got) < len(titles):  # 빠뜨린 제목을 곧바로 되풀이해 묻지 않는다
+                    self.ai_wait = time.monotonic() + 600
+                    return
 
     def _ai_result(self, error):
-        if error and error != self.s.get("ai_error"):
-            self.s.event("warn", f"AI 뉴스 분석 실패: {error}. 낱말 규칙으로 대신합니다")
-            self.notify("ai-" + now()[:10], "AI 뉴스 분석을 하지 못했습니다", f"{error}. 매매 점검은 낱말 규칙으로 계속합니다.")
-        self.s.set("ai_error", error)
+        with self.lock:
+            if error and error != self.s.get("ai_error"):
+                self.s.event("warn", f"AI 뉴스 분석 실패: {error}. 낱말 규칙으로 대신합니다")
+                self.notify("ai-" + now()[:10], "AI 뉴스 분석을 하지 못했습니다",
+                            f"{error}. 매매 점검은 낱말 규칙으로 계속합니다.")
+            self.s.set("ai_error", error)
 
     def test_ai(self):
+        if not self.ai:
+            raise UserError("OpenRouter 키가 없습니다. .env 파일에 키를 넣고 프로그램을 다시 실행하세요")
+        if not self.ai_lock.acquire(blocking=False):
+            raise UserError("지금 AI가 뉴스를 읽고 있습니다. 잠시 뒤 다시 눌러 주세요")
+        try:
+            _, model = self._ask_ai(["Sample company wins large AI chip order"])
+        except AIError as x:
+            self._ai_result(str(x))
+            raise UserError(str(x))
+        finally:
+            self.ai_lock.release()
+        self.ai_wait = 0
+        self._ai_result(None)
         with self.lock:
-            if not self.ai:
-                raise UserError("OpenRouter 키가 없습니다. .env 파일에 키를 넣고 프로그램을 다시 실행하세요")
-            try:
-                got, model = self._ask_ai(["Sample company wins large AI chip order"])
-            except AIError as x:
-                self._ai_result(str(x))
-                raise UserError(str(x))
-            self.ai_wait = 0
-            self._ai_result(None)
             self.s.event("info", f"AI 연결을 확인했습니다 ({model})")
 
     def _read_news(self, companies):
@@ -142,11 +163,8 @@ class Engine:
                 result = json.loads(x["result"]) if x else self.rules.analyze(a["title"])
                 c["news"].append({**a, **result, "by": x["model"] if x else self.rules.name})
 
-    def companies(self, analyze=False):
-        """화면을 볼 때마다 요청이 나가지 않도록 AI 분석은 매매 점검 때만 한다."""
+    def companies(self):
         cs = self.src.companies()
-        if analyze:
-            self._analyze_news(cs)
         self._read_news(cs)
         self._apply_actions(cs)
         self._seen = cs
@@ -511,7 +529,7 @@ class Engine:
         """점검 한 번. 결과는 ok, error, stopped, mismatch 중 하나다."""
         with self.lock:
             try:
-                companies = self.companies(analyze=True)
+                companies = self.companies()
             except SourceError as x:
                 self.failed(str(x))
                 return "error"

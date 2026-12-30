@@ -56,7 +56,16 @@ class Scheduler(threading.Thread):
         self.e, self.retry, self.demo_at, self.beat = engine, 0, 0, 0
         self.quit = threading.Event()
 
+    def read_news(self):
+        while not self.quit.wait(5):
+            try:
+                self.e.refresh_news()
+            except Exception as x:
+                self.e.ai_wait = time.monotonic() + 600
+                self.e._ai_result(f"내부 오류 ({type(x).__name__})")
+
     def run(self):
+        threading.Thread(target=self.read_news, daemon=True).start()
         while not self.quit.wait(2):
             try:
                 self.tick(datetime.now(timezone.utc), time.monotonic())

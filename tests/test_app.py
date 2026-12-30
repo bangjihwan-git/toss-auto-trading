@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -404,10 +405,11 @@ class NewsAI(unittest.TestCase):
             e = f.engine()
             e.save_holding("KR-D", 77, 91234)
             e.state()
-            self.assertEqual(f.seen, [])  # 화면만 봐서는 요청하지 않음
-            self.assertEqual(e.run_cycle(), "ok")
-            n = len(f.seen)
             e.run_cycle()
+            self.assertEqual(f.seen, [])  # 화면과 매매 점검은 AI를 기다리지 않음
+            e.refresh_news()
+            n = len(f.seen)
+            e.refresh_news()
             e.state()
             self.assertEqual((len(f.seen), e.ai_calls()[1]), (n, n))
             titles = {a["title"] for c in e.src.companies().values() for a in c["articles"]}
@@ -423,16 +425,17 @@ class NewsAI(unittest.TestCase):
     def test_falls_back_to_second_model(self):
         for bad in ((429, {}), (404, {}), (200, {"error": {"code": 502}}), (200, {"choices": []}), (200, []), "죄송합니다", '{"items":[]}'):
             with FakeRouter(bad, good) as f:
-                self.assertEqual(f.engine().run_cycle(), "ok")
+                f.engine().refresh_news()
                 self.assertEqual([b["model"] for b, _ in f.seen][:2], ["a/one:free", "b/two:free"])
 
     def test_failure_keeps_trading_with_rules_and_waits(self):
         with FakeRouter((401, {"error": "SECRET-KEY"})) as f:
             e = f.engine()
+            e.refresh_news()
             self.assertEqual(e.run_cycle(), "ok")
             self.assertTrue(e.s.positions())
             self.assertEqual(len(f.seen), 1)  # 키 문제는 다른 모델로 반복하지 않음
-            e.run_cycle()
+            e.refresh_news()
             self.assertEqual(len(f.seen), 1)  # 10분 동안 다시 묻지 않음
             self.assertEqual({n["by"] for c in e.companies().values() for n in c["news"]}, {"낱말 규칙"})
             self.assertIn("키", e.state()["ai"]["error"])
@@ -445,12 +448,46 @@ class NewsAI(unittest.TestCase):
             e.save_settings({"ai_calls_day": 3}, {})
             for _ in range(5):
                 e.ai_wait = 0
-                e.run_cycle()
+                e.refresh_news()
             self.assertEqual(len(f.seen), 3)
             e.save_settings({"ai_calls_day": 0}, {})
             e.ai_wait = 0
-            e.run_cycle()
+            e.refresh_news()
             self.assertEqual(len(f.seen), 3)
+
+    def test_slow_drip_is_cut_off_and_screen_stays_usable(self):
+        class Drip(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for _ in range(100):  # 답 없이 빈칸만 계속 보내는 서버
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Drip)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            st = Store(":memory:")
+            e = Engine(st, VirtualSource(st), OpenRouter("k", ("a/one:free",), f"http://127.0.0.1:{srv.server_address[1]}", 0.6))
+            job = threading.Thread(target=e.refresh_news)
+            start = time.monotonic()
+            job.start()
+            time.sleep(0.2)
+            e.state()
+            self.assertTrue(job.is_alive())  # AI를 기다리는 동안에도 화면은 바로 나온다
+            job.join(3)
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertTrue(e.state()["ai"]["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_bad_items_are_dropped(self):
         got = parse(json.dumps({"items": [{"n": 1, "tone": 1, "themes": "AI"}, {"n": 2, "tone": 5}, {"n": 9, "tone": 1},
@@ -472,7 +509,7 @@ class NewsAI(unittest.TestCase):
             p.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
             self.assertIsNone(OpenRouter.from_env(p))
             p.write_text('# 메모\nOPENROUTER_API_KEY="k1"\nOPENROUTER_MODELS=\n', encoding="utf-8-sig")  # 메모장 저장 형식
-            self.assertEqual(OpenRouter.from_env(p).models[0], "google/gemma-4-31b-it:free")
+            self.assertEqual(OpenRouter.from_env(p).models[0], "nvidia/nemotron-3-ultra-550b-a55b:free")
             p.write_text("OPENROUTER_API_KEY=k1\nOPENROUTER_MODELS=a/x:free, a/paid\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 OpenRouter.from_env(p)

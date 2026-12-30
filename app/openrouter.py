@@ -5,12 +5,13 @@
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
-MODELS = ("google/gemma-4-31b-it:free", "z-ai/glm-5.3:free")
+MODELS = ("nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free", "z-ai/glm-5.3:free")
 THEMES = ("AI", "반도체", "로봇·자동화", "바이오", "에너지", "전기차·배터리", "우주·방산", "소프트웨어", "소비재", "금융")
 BATCH = 20
 PROMPT = """너는 한국어와 영어 주식 뉴스 제목을 분류한다. 입력은 {"n": 번호, "title": 제목} 목록이다.
@@ -92,9 +93,10 @@ class OpenRouter:
                              {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]}
         req = urllib.request.Request(self.url, json.dumps(body).encode(), {
             "Authorization": "Bearer " + self._key, "Content-Type": "application/json"})
+        start = time.monotonic()
         try:
             with self._open(req, timeout=self.timeout) as r:
-                got = json.loads(r.read(2_000_000))
+                got = json.loads(self._read(r, start))
         except urllib.error.HTTPError as e:
             code = e.code
             e.close()
@@ -114,6 +116,15 @@ class OpenRouter:
             raise AIError("AI가 빈 답을 보냈습니다")
         return parse(text, len(titles)), str(got.get("model") or model)[:100]
 
+    def _read(self, r, start):
+        """답을 기다리는 동안 서버가 빈칸을 계속 보내면 소켓 제한이 걸리지 않아 전체 시간을 따로 잰다."""
+        out = b""
+        while part := r.read1(65536):
+            out += part
+            if time.monotonic() - start > self.timeout or len(out) > 2_000_000:
+                raise OSError
+        return out
+
     @staticmethod
     def _http(code):
         if code in (401, 403):
@@ -123,5 +134,5 @@ class OpenRouter:
         if code == 404:
             return AIError("모델을 찾지 못했습니다. 무료 제공이 끝났거나 개인정보 설정에 막혔을 수 있습니다")
         if code == 429:
-            return AIError("무료 사용 한도에 걸렸습니다. 잠시 뒤 다시 시도합니다")
+            return AIError("무료 모델이 붐비거나 하루 한도를 다 썼습니다. 잠시 뒤 다시 시도합니다")
         return AIError(f"OpenRouter 오류 (코드 {code})")
